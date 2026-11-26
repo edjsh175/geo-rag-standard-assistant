@@ -557,21 +557,58 @@ python scripts/evaluate_geoai_agent_results.py path/to/results.json
 
 ---
 
-## 产品预览
+## 产品预览与演示指引
 
-### 登录与公开演示
+### 演示入口与快速体验
 
-![Login page](docs/screenshots/login-light.png)
+为确保演示与面试评审时的高可用与确定性（避免公网网络波动、跨网限制或临时连接中断风险），推荐通过本地一键启动或受控演示环境体验完整交互流程：
 
-### 2D 地图工作台
+- **本地演示入口**：启动前后端后直接访问 `http://localhost:3000`（详见下文[快速开始](#快速开始)）
+- **访客一键体验（免密直达）**：
+  1. 打开系统登录页后，无需输入用户名或密码；
+  2. 直接点击界面下方的 **【访客体验】** 按钮；
+  3. 系统自动分配临时访客身份（通过安全 JWT 凭据）与体验配额（支持体验检索、图层操作、证据溯源及受控 AI 生成），一键进入 2D/3D 交互工作台。
+  > *注：如需体验知识库导入、系统配置等管理员权限，可使用本地测试账号（如 `admin`）登录。*
 
-标准检索、AI 问答、Citation、图层操作与地图联动位于同一工作台。
+---
 
-![2D map workspace](docs/screenshots/workspace-2d-map.png)
+### 面试演示推荐：3分钟可照做任务（Step-by-Step Walkthrough）
 
-### 3D 地球
+进入工作台后，可按照以下标准化任务步骤进行端到端全链路操作演示：
 
-![3D globe workspace](docs/screenshots/workspace-3d-globe.png)
+```text
+[提问与检索] ───> [Agent多步规划与空间工具] ───> [2D/3D地图联动] ───> [Citation证据溯源]
+```
+
+1. **发起标准检索与地理分析**：
+   - 在左侧智能对话框中输入标准检索与空间查询指令，例如：
+     > *“请查询《国土空间规划城市体检评估规程》中关于生态空间与绿地服务半径的要求，并定位到相关行政区划图层。”*
+   - 或直接点击界面预设的快速示例问题。
+2. **观察 Agent Runtime 确定性执行**：
+   - 观察执行过程日志：系统基于 `MapContext` 收集视口状态，规划执行检索与 GIS 浏览器工具；
+   - 空间渲染联动：右侧地图自动响应定位，平移缩放到目标地理范围，并动态渲染对应矢量要素边界。
+3. **核验严格证据链条（Citation）**：
+   - 查看生成回答中的引用徽标 `[1]`、`[2]`；
+   - 点击徽标或右侧抽屉，查看底层绑定的 **Frozen Evidence**（规范原文切片、来源文件、章节号与段落高亮），验证真实无幻觉的 Grounding 审查机制。
+4. **2D/3D 地图视图无缝切换**：
+   - 点击工作台右上角的二维/三维模式切换按钮，平滑切换至 Cesium 3D 数字地球，体验倾斜摄影、大范围地形漫游与图层树显隐控制。
+
+---
+
+### 访问受限/网络波动时的兜底方案（离线录屏与截图）
+
+在现场演示、弱网环境或大模型 API 服务受限时，可使用以下完备的离线材料确保演示不受阻碍：
+
+1. **核心工作流高保真截图**：
+   - **登录与访客入口**：包含动效背景、免密访客入口与明暗主题
+     ![Login page](docs/screenshots/login-light.png)
+   - **2D 地图工作台与规范联动**：标准检索、AI 问答、Citation 溯源、图层控制与地图联动
+     ![2D map workspace](docs/screenshots/workspace-2d-map.png)
+   - **3D 数字地球与宏观地理展示**：空间要素渲染、多源底图融合与全屏三维视口
+     ![3D globe workspace](docs/screenshots/workspace-3d-globe.png)
+2. **演示短录屏备选（1~2 分钟实操视频）**：
+   - 建议在面试汇报前准备一段录制好的 1080P 操作短录屏（展示“访客登录 -> 提问规划 -> 地图自动联动渲染 -> 点击引用溯源”全闭环）；
+   - 若遇到环境不可达或网络中断，可立即切至本地短录屏播放，保障面试技术演示 100% 稳妥。
 
 ---
 
@@ -666,7 +703,12 @@ geo-rag-standard-assistant/
 ├─ scripts/
 │  ├─ preflight_geoai_agent_e2e.py
 │  └─ evaluate_geoai_agent_results.py
-├─ docs/
+├─ docs/                    # 文档中心（见 docs/README.md）
+│  ├─ prd/                  # 产品需求与标准语料审计
+│  ├─ architecture/         # 系统架构、4大能力域与前端工作台设计
+│  ├─ ops/                  # 部署、认证与发布运维
+│  ├─ archive/              # 历史计划、评审与证据只读归档
+│  └─ screenshots/          # 界面演示截图
 ├─ docker/
 ├─ docker-compose.yml
 └─ README.md
@@ -836,13 +878,20 @@ python scripts/preflight_geoai_agent_e2e.py
 
 ## 设计文档
 
-主要设计与实施文档：
+文档总索引与后续新增文档存放规范见 [docs/README.md](docs/README.md)。
 
-- `docs/superpowers/specs/2026-10-02-geoai-region-selection-standard-spatial-fusion-prd.md`
-- `docs/superpowers/specs/2026-09-30-geoai-agent-framework-reuse-gis-loop-geosql-architecture-convergence-prd.md`
-- `docs/superpowers/specs/2026-09-23-georag-gis-observation-spatial-eval-design.md`
-- `docs/superpowers/plans/2026-09-23-georag-gis-observation-spatial-eval.md`
-- `docs/DEPLOY.md`
+核心产品与架构文档：
+
+- [PRD-v1-site-selection-compliance.md](docs/prd/PRD-v1-site-selection-compliance.md) — 建设项目选址合规审查系统产品需求文档（当前锚点）
+- [STANDARDS-CORPUS-AUDIT.md](docs/prd/STANDARDS-CORPUS-AUDIT.md) — 标准语料 GIS 可执行性全面审计与待补清单
+- [SYSTEM-ARCHITECTURE-AND-DOMAINS.md](docs/architecture/SYSTEM-ARCHITECTURE-AND-DOMAINS.md) — 系统总体架构与 4 大能力域代码映射
+- [FRONTEND-COMPLIANCE-WORKBENCH-DESIGN.md](docs/architecture/FRONTEND-COMPLIANCE-WORKBENCH-DESIGN.md) — 前端 2D 选址合规审查工作台设计
+- [MVP-1.0-IMPLEMENTATION-PLAN.md](docs/architecture/MVP-1.0-IMPLEMENTATION-PLAN.md) — 基础场景 1.0 最小代码改动清单
+- [RAG_SEARCH_FILTERS_RERANK.md](docs/architecture/RAG_SEARCH_FILTERS_RERANK.md) — 检索过滤与重排语义规范
+- [AI_ENGINEERING_STANDARDS.md](docs/architecture/AI_ENGINEERING_STANDARDS.md) — AI 辅助软件工程统一执行规范
+- [DEPLOY.md](docs/ops/DEPLOY.md) — 环境部署与运维指南
+
+历史规划、设计草稿与阶段交付评审归档见 `docs/archive/`（例如 [region-selection-fusion-prd](docs/archive/superpowers/specs/2026-10-02-geoai-region-selection-standard-spatial-fusion-prd.md)、[architecture-convergence-prd](docs/archive/superpowers/specs/2026-09-30-geoai-agent-framework-reuse-gis-loop-geosql-architecture-convergence-prd.md)）。
 
 ---
 

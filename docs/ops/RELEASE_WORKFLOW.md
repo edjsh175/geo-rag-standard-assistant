@@ -95,7 +95,7 @@ node scripts/deploy_frontend_build.mjs \
 - `/health` 和 `/api/search/health` 保持匿名可访问，供启动加载页使用
 - 其他受保护业务接口未登录访问应返回 `401`
 
-详细认证说明见 [AUTH_BOOT_DEPLOY.md](/D:/work/Project/ragAI知识库%20(2)/ragAI知识库/docs/AUTH_BOOT_DEPLOY.md:1)。
+详细认证说明见 [AUTH_BOOT_DEPLOY.md](./AUTH_BOOT_DEPLOY.md)。
 
 ## 7. 发布后验证
 
