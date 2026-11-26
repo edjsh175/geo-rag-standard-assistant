@@ -44,8 +44,8 @@ docs/
 
 ### 通用书写红线
 
-1. **禁止散落根目录**：除仓库入口 `README.md` 与 `AGENTS.md` 外，**不得**在仓库根目录或 `docs/` 根目录直接新增零散 `.md` 文档。
-2. **禁止本机绝对路径**：Markdown 内部引用仓库内文件必须使用相对路径（如 `[DEPLOY.md](../ops/DEPLOY.md)`），严禁出现 `D:/...`、`C:/...` 等本机路径。
+1. **禁止散落根目录**：除仓库入口 `README.md`、`AGENTS.md` 以及文档中心索引 `docs/README.md`、阶段交接报告 `docs/HANDOVER-<milestone>.md` 外，**不得**在仓库根目录或 `docs/` 根目录直接新增零散 `.md` 文档。
+2. **禁止本机绝对路径**：Markdown 内部引用仓库内文件必须使用相对路径（例如在 `docs/` 根目录写 `[DEPLOY.md](./ops/DEPLOY.md)`，在子目录写 `../ops/DEPLOY.md`），严禁出现类似 Windows 盘符绝对路径的写法。
 3. **禁止删除有历史价值的记录**：废弃设计、旧评测证据与个人笔记统一移入 `docs/archive/`（个人笔记不入 Git 版本库，留在 `docs/archive/personal-notes/`）。
 4. **文档与代码同步**：每次新增或修改后端 Tool、GeoSQL 表白名单或前端面板契约时，同步更新 `docs/architecture/SYSTEM-ARCHITECTURE-AND-DOMAINS.md` 与本索引页。
 

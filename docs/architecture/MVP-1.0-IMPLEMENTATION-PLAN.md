@@ -15,13 +15,13 @@
    └─► 返回 layer_ref -> inspect_layer_features -> get_feature_geometry (得 site_geom)
 3. list_applicable_standards / retrieve_kb(query="安全退距/控制区...")
    └─► 召回量化阈值 distance_m 与 source_evidence_id
-4. query_geospatial_data(target_table="spatial_control_features", spatial={operation: "intersects/distance", geometry: site_geom})
+4. query_geospatial_data(operation="intersects", target_table="spatial_control_features", spatial={"geometry": site_geom})
    └─► 查询周边公路/河道矢量要素 baseline_geom
 5. create_buffer(geometry=baseline_geom, distance_m=X, source_evidence_id=ev_id)
    └─► 返回管控缓冲带 buffer_geom (绑定参数溯源 Evidence)
-6. spatial_overlay(left=site_geom, right=buffer_geom, operation="intersection")
-   └─► 返回 overlap_geom + site_area_m2 + overlap_area_m2 + overlap_ratio_pct
-7. spatial_overlay(left=site_geom, right=buffer_geom, operation="difference")
+6. spatial_overlay(left={"geometry": site_geom}, right={"geometry": buffer_geom}, operation="intersection")
+   └─► 返回 overlap_geom + left_area_m2 + overlap_area_m2 + overlap_ratio_pct
+7. spatial_overlay(left={"geometry": site_geom}, right={"geometry": buffer_geom}, operation="difference")
    └─► 返回 net_usable_geom + net_usable_area_m2
 8. render_geojson_layer × 3（黄色管控带 / 红色压占区 / 绿色合规净用地）
 9. compose_answer（引用 [规范 Evidence] + [PostGIS Evidence]）→ 前端投影至合规结果面板
@@ -71,7 +71,7 @@
     ```
     - 增加 `@model_validator(mode="after")`：要求 `center` 与 `geometry` 恰好提供其一；若传 `geometry` 则调用 `validate_geojson_geometry(self.geometry)`；若传 `center` 则校验经纬度范围。
 - **修改 `Backend/app/services/spatial_service.py`**：
-  - 升级 `SpatialService.create_buffer(...)`：支持传入 `geometry: dict[str, Any] | None = None` 或 `center: list[float] | None = None`；
+  - 升级 `SpatialService.create_buffer(self, center: List[float] | None = None, distance: float | None = None, *, geometry: Dict[str, Any] | None = None, distance_m: float | None = None)`：保留现有 `center` 与 `distance` 形参兼容（避免破坏现有 `SpatialService.create_buffer(center=..., distance=...)` 单元测试与调用方），同时支持传入 `geometry` 与 `distance_m`；
   - 当传入 `geometry` 时执行：`ST_AsGeoJSON(ST_Buffer(ST_SetSRID(ST_GeomFromGeoJSON(:geojson), 4326)::geography, :distance)::geometry)::json`，并同时计算返回缓冲区自身面积 `area_m2` 与 `bbox`。
 - **修改 `Backend/app/services/agent/tool_runtime.py`**（`_spatial_operation`）：
   - 当 `call.name == "create_buffer"` 且携带 `source_evidence_id` 时：
@@ -118,7 +118,7 @@
 | 验收项 | 位置 / 命令 | 验证要求 |
 | :--- | :--- | :--- |
 | **1. 单元测试（后端）** | `Backend/tests/test_compliance_spatial_ops.py`（新增） | 验证 `create_buffer` 线/面输入 + `source_evidence_id` 合法性校验（无效 ID 必须 fail-close）；验证 `overlay` 返回 `left_area_m2`、`overlap_area_m2`、`overlap_ratio_pct`、`net_usable_area_m2` 精确计算 |
-| **2. GeoSQL 白名单测试** | `Backend/tests/test_geosql_*.py`（扩展） | 验证 `spatial_control_features` 允许查询且拒绝非法表/字段与裸 SQL |
+| **2. GeoSQL 白名单测试** | `Backend/tests/test_geosql_v1.py`（扩展） | 验证 `spatial_control_features` 允许查询且拒绝非法表/字段与裸 SQL |
 | **3. 前端投影与 UI 单测** | `frontend/tests/complianceWorkbench.test.tsx`（新增） | 验证 `projectComplianceReview()` 对 `CONFLICT` / `COMPLIANT` / `INSUFFICIENT_EVIDENCE` 三态投影及面板渲染 |
 | **4. 样本数据固定件** | `evals/fixtures/site_selection_demo/`（新增） | 1 份仿真拟建地块 `site_conflict.geojson` + 1 份示范区测试脚本入库 SQL（明示仿真/OSM 来源） |
 | **5. 端到端验收用例** | `scripts/` 或 `evals/` 新增至少 1 条 MVP 1.0 E2E 用例 | 完整跑通：选区 → 上传/导入地块 → 查规范得退距 + `source_evidence_id` → GeoSQL 查底图 → Buffer → Overlay → 黄/红/绿三层渲染 → 结果面板双证据呈现 |

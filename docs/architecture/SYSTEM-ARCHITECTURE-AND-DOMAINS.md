@@ -92,7 +92,7 @@ flowchart TD
 | **1. `create_buffer` 几何与溯源** | `CreateBufferInput` 仅支持点坐标 `center: tuple[float, float]` 与 `distance_m: float`，无规范依据绑定字段 | 需支持线/面/点 `geometry` 输入（用于公路中心线/河道岸线退距）并增加 `source_evidence_id` 溯源校验 |
 | **2. `spatial_overlay` 量化指标** | `SpatialService.overlay()` 仅返回单个 `area_m2`（结果几何面积），且超过 8192 字节会截断 `geometry` | 需返回 `left_area_m2`、`overlap_area_m2`、`overlap_ratio_pct`、`net_usable_area_m2` 完整合规量化指标，避免大几何截断导致前端无法渲染 |
 | **3. GeoSQL 表白名单** | `DEFAULT_GEOSQL_CATALOG` 目前仅有 `spatial_regions` 一张行政区划表 | 需扩充示范区管控底图专题表白名单（如道路/水系/生态红线要素表）及对应迁移 DDL |
-| **4. 前端工作台承载** | 当前无业务分组图层面板与合规审查结果面板，工具输出散落在 `GenericToolView.tsx` 中 | 需落地三区工作台、按“底图 / 待审地块 / 审查结果（黄/红/绿）”分组图层与右侧合规结论卡片（见前端设计文档） |
+| **4. 前端工作台承载** | 当前无业务分组图层面板与合规审查结果面板，工具输出散落在 `GenericToolView.tsx` 中；且 `ToolRuntime._spatial_operation` / `_geosql_operation` 返回单数 `evidence_id`，与 `event_projection.tool_result_summary()` 白名单透传复数键 `evidence_ids` 存在契约断层 | 需落地三区工作台、按“底图 / 待审地块 / 审查结果（黄/红/绿）”分组图层与右侧合规结论卡片（见前端设计文档），并在阶段 1/3 统一摘要键（`GenericToolView.tsx` 已提前兼容 `evidence_ids` 与 `evidence_id`） |
 
 ---
 
