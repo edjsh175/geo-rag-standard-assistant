@@ -21,22 +21,26 @@ const renderJson = (value: unknown): string => {
   return text.length > LIMIT ? `${text.slice(0, LIMIT)}…（已截断）` : text;
 };
 
-const views: Record<string, { title: string; input: string[]; output: string[] }> = {
-  retrieve_kb: { title: '检索知识库', input: ['query'], output: ['evidence_ids', 'candidate_count', 'admitted_count'] },
-  list_applicable_standards: { title: '列出适用标准', input: ['query', 'limit', 'cursor'], output: ['eligible_count', 'unresolved_count', 'coverage_complete', 'next_cursor'] },
-  import_vector_dataset: { title: '导入矢量数据集', input: ['file_ref', 'name'], output: ['layer_ids', 'layer_count', 'feature_count'] },
-  set_layer_visibility: { title: '图层显隐控制', input: ['layer_ref', 'visible'], output: [] },
-  set_vector_style: { title: '更新矢量样式', input: ['layer_ref', 'style'], output: [] },
-  fit_vector_layer: { title: '缩放至图层范围', input: ['layer_ref'], output: [] },
-  locate_map: { title: '地图视角定位', input: ['longitude', 'latitude', 'zoom'], output: [] },
-  select_region: { title: '选择行政区', input: ['adcode', 'region_name'], output: ['adcode', 'name'] },
-  inspect_layer_features: { title: '要素属性探查', input: ['layer_ref', 'offset', 'limit'], output: ['feature_ids', 'feature_count'] },
-  get_feature_geometry: { title: '提取要素空间几何', input: ['feature_ref'], output: ['feature_count'] },
-  query_spatial_relation: { title: 'PostGIS 空间关系查询', input: ['left', 'right', 'relation'], output: ['result_ids', 'result_count', 'evidence_ids'] },
-  spatial_overlay: { title: 'PostGIS 空间拓扑叠加', input: ['left', 'right', 'operation'], output: ['result_ids', 'result_count', 'evidence_ids'] },
-  create_buffer: { title: 'PostGIS 缓冲区分析', input: ['center', 'distance_m'], output: ['evidence_id'] },
-  render_geojson_layer: { title: '渲染 GeoJSON 图层', input: ['geojson', 'name', 'style'], output: ['layer_ref', 'feature_count'] },
-  query_geospatial_data: { title: 'GeoSQL 空间查询', input: ['operation', 'target_table', 'select_fields', 'filters', 'spatial', 'limit'], output: ['evidence_id'] },
+type ToolDomain = '规范检索' | '空间数据' | '空间分析' | '地图控制';
+
+const views: Record<string, { title: string; domain: ToolDomain; input: string[]; output: string[] }> = {
+  retrieve_kb: { title: '检索知识库', domain: '规范检索', input: ['query'], output: ['evidence_ids', 'candidate_count', 'admitted_count'] },
+  list_applicable_standards: { title: '列出适用标准', domain: '规范检索', input: ['query', 'limit', 'cursor'], output: ['eligible_count', 'unresolved_count', 'coverage_complete', 'next_cursor'] },
+  search_evidence_memory: { title: '搜索会话证据', domain: '规范检索', input: ['query', 'limit'], output: ['evidence_ids', 'matched_count'] },
+  reuse_evidence: { title: '复用历史证据', domain: '规范检索', input: ['query', 'limit'], output: ['evidence_ids', 'match_count'] },
+  import_vector_dataset: { title: '导入矢量数据集', domain: '空间数据', input: ['file_ref', 'name'], output: ['layer_ids', 'layer_count', 'feature_count'] },
+  query_geospatial_data: { title: 'GeoSQL 空间查询', domain: '空间数据', input: ['operation', 'target_table', 'select_fields', 'filters', 'spatial', 'limit'], output: ['evidence_id'] },
+  inspect_layer_features: { title: '要素属性探查', domain: '空间数据', input: ['layer_ref', 'offset', 'limit'], output: ['feature_ids', 'feature_count'] },
+  get_feature_geometry: { title: '提取要素空间几何', domain: '空间数据', input: ['feature_ref'], output: ['feature_count'] },
+  query_spatial_relation: { title: 'PostGIS 空间关系查询', domain: '空间分析', input: ['left', 'right', 'relation'], output: ['result_ids', 'result_count', 'evidence_ids'] },
+  spatial_overlay: { title: 'PostGIS 空间拓扑叠加', domain: '空间分析', input: ['left', 'right', 'operation'], output: ['result_ids', 'result_count', 'evidence_ids'] },
+  create_buffer: { title: 'PostGIS 缓冲区分析', domain: '空间分析', input: ['center', 'distance_m'], output: ['evidence_id'] },
+  select_region: { title: '选择行政区', domain: '地图控制', input: ['adcode', 'region_name'], output: ['adcode', 'name'] },
+  render_geojson_layer: { title: '渲染 GeoJSON 图层', domain: '地图控制', input: ['geojson', 'name', 'style'], output: ['layer_ref', 'feature_count'] },
+  set_layer_visibility: { title: '图层显隐控制', domain: '地图控制', input: ['layer_ref', 'visible'], output: [] },
+  set_vector_style: { title: '更新矢量样式', domain: '地图控制', input: ['layer_ref', 'style'], output: [] },
+  fit_vector_layer: { title: '缩放至图层范围', domain: '地图控制', input: ['layer_ref'], output: [] },
+  locate_map: { title: '地图视角定位', domain: '地图控制', input: ['longitude', 'latitude', 'zoom'], output: [] },
 };
 
 const fields = (value: Record<string, unknown> | undefined, names: string[]) => names
@@ -51,9 +55,14 @@ export const GenericToolView: React.FC<GenericToolViewProps> = ({ tool }) => {
   const outputFacts = fields(tool.output, config?.output || []);
   return (
     <div className="space-y-2.5 font-sans" data-tool-renderer={config ? tool.toolName : 'generic'}>
-      <div className="text-[10px] text-on-background/50 font-semibold uppercase tracking-wider flex items-center gap-1.5">
+      <div className="text-[10px] text-on-background/50 font-semibold uppercase tracking-wider flex items-center gap-1.5 flex-wrap">
         <span>Call ID</span>
         <span className="normal-case font-mono text-on-background/80 font-medium px-1.5 py-0.5 rounded bg-surface-container/60 border border-outline/50">{tool.callId}</span>
+        {config && (
+          <span className="normal-case text-on-background/70 font-medium px-1.5 py-0.5 rounded bg-surface-container/60 border border-outline/50">
+            {config.domain}
+          </span>
+        )}
       </div>
       {config && inputFacts.length > 0 && (
         <div className="flex flex-wrap gap-1">

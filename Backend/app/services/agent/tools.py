@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Mapping
+from enum import Enum
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.services.geosql.contracts import GeoQueryPlan
+
+
+class CapabilityDomain(str, Enum):
+    """Four canonical capability domains aligned with PRD v1.0."""
+
+    KNOWLEDGE_RETRIEVAL = "knowledge_retrieval"
+    SPATIAL_DATA = "spatial_data"
+    SPATIAL_COMPLIANCE = "spatial_compliance"
+    WEBGIS_VISUALIZATION = "webgis_visualization"
 
 
 BROWSER_TOOL_NAMES = frozenset(
@@ -46,10 +57,6 @@ class ListApplicableStandardsInput(BaseModel):
 class ReuseEvidenceInput(BaseModel):
     query: str = Field(..., min_length=1)
     limit: int = Field(8, ge=1, le=50)
-
-
-class LimitationInput(BaseModel):
-    message: str = Field(..., min_length=1)
 
 
 class ImportVectorDatasetInput(BaseModel):
@@ -199,6 +206,7 @@ class ToolSpec:
     cancel_supported: bool = False
     provider: str = "server"  # "server", "browser", "postgis", "kb"
     permission: str | None = None
+    domain: CapabilityDomain | None = None
 
     @property
     def input_schema(self) -> Mapping[str, Any]:
@@ -217,6 +225,10 @@ class ToolRegistry:
 
     def specs(self) -> tuple[ToolSpec, ...]:
         return tuple(self._specs.values())
+
+    def specs_by_domain(self, domain: CapabilityDomain) -> tuple[ToolSpec, ...]:
+        """Return tool specs belonging to the given capability domain."""
+        return tuple(spec for spec in self._specs.values() if spec.domain == domain)
 
     def specs_for(self, names: set[str] | frozenset[str] | Sequence[str]) -> tuple[ToolSpec, ...]:
         name_set = set(names)
@@ -320,161 +332,214 @@ def executable_tool_names(
     return frozenset(non_browser | (supported & registry.names()))
 
 
+def _knowledge_retrieval_tool_specs() -> tuple[ToolSpec, ...]:
+    """Domain 1: Standard & knowledge retrieval tools."""
+    return (
+        ToolSpec(
+            name="retrieve_kb",
+            description=(
+                "Search the product knowledge base for evidence needed to resolve "
+                "the current information gap. The Controller chooses when and how "
+                "often to use this tool."
+            ),
+            input_model=RetrieveKbInput,
+            use_when="需要查询知识库以解决当前信息缺失时由 Controller 自主规划调用。",
+            avoid_when="当前会话已存在足够证据，或纯闲聊无需知识库时禁止调用。",
+            result_semantics="将知识库召回的候选文档通过证据账本准入为可引用的 EvidenceItem。",
+            failure_semantics="检索通道全部不可用时抛出异常或返回空结果。",
+            provider="kb",
+            domain=CapabilityDomain.KNOWLEDGE_RETRIEVAL,
+        ),
+        ToolSpec(
+            name="list_applicable_standards",
+            description=(
+                "Deterministically list or count standards applicable to the current active_region. "
+                "Use this for complete/list/count catalogue questions instead of semantic Top-K retrieval."
+            ),
+            input_model=ListApplicableStandardsInput,
+            use_when="用户问当前行政区有哪些、全部、清单、数量或是否列全标准时调用；可带主题 query 缩小目录。",
+            avoid_when="用户询问某标准具体内容、条款、要求或解释时使用 retrieve_kb，而不是本工具。",
+            result_semantics="返回适用标准目录、eligible_count、unresolved_count、coverage_complete 与分页游标，并写入 Evidence Ledger。",
+            failure_semantics="没有 active_region 时返回失败，不猜测区域。",
+            provider="kb",
+            domain=CapabilityDomain.KNOWLEDGE_RETRIEVAL,
+        ),
+        ToolSpec(
+            name="search_evidence_memory",
+            description="Search historical evidence already admitted in this session by query.",
+            input_model=SearchEvidenceMemoryInput,
+            use_when="当前会话有多轮历史证据，且需要主动按语义搜索未在当前轮次直接投影的证据时调用。",
+            avoid_when="当前工作证据已足够或尚未产生任何历史证据时禁止调用。",
+            result_semantics="返回历史证据匹配项列表及 evidence_id，供后续决策或 compose_answer 挑选。",
+            provider="server",
+            domain=CapabilityDomain.KNOWLEDGE_RETRIEVAL,
+        ),
+        ToolSpec(
+            name="reuse_evidence",
+            description=(
+                "Search evidence already admitted in this session and explicitly "
+                "activate selected matches for the current turn."
+            ),
+            input_model=ReuseEvidenceInput,
+            use_when="搜索历史证据并将其激活进入当前轮次工作证据集。",
+            provider="server",
+            domain=CapabilityDomain.KNOWLEDGE_RETRIEVAL,
+        ),
+    )
+
+
+def _spatial_data_tool_specs() -> tuple[ToolSpec, ...]:
+    """Domain 2: Spatial dataset & GeoSQL catalogue management tools."""
+    return (
+        ToolSpec(
+            name="import_vector_dataset",
+            description="Request browser execution to import a referenced SHP or GeoJSON dataset into the active WebGIS map.",
+            input_model=ImportVectorDatasetInput,
+            use_when="用户明确要求在地图上加载/导入矢量数据图层时调用。",
+            result_semantics="浏览器端异步解析并渲染新图层，返回包含 layer_ref 的收据。",
+            side_effect=True,
+            provider="browser",
+            domain=CapabilityDomain.SPATIAL_DATA,
+        ),
+        ToolSpec(
+            name="query_geospatial_data",
+            description="Execute a validated GeoQueryPlan without SQL text. Current catalog: spatial_regions; selectable columns: id, adcode, region_name, geometry, created_at; filterable columns exclude geometry.",
+            input_model=GeoQueryPlan,
+            use_when="需要按属性、空间关系、距离或最近邻查询受控空间数据时调用。",
+            result_semantics="返回受限行集并写入 Evidence Ledger；若结果含 geometry，同时返回可渲染 GeoJSON。",
+            provider="postgis",
+            domain=CapabilityDomain.SPATIAL_DATA,
+        ),
+        ToolSpec(
+            name="inspect_layer_features",
+            description="Inspect a bounded page of feature_ref identities and properties from a stable browser layer_ref.",
+            input_model=InspectLayerFeaturesInput,
+            use_when="需要查看图层内部要素的属性表或分页信息时调用。",
+            provider="browser",
+            domain=CapabilityDomain.SPATIAL_DATA,
+        ),
+        ToolSpec(
+            name="get_feature_geometry",
+            description="Read exact GeoJSON geometry and properties for one stable browser feature_ref.",
+            input_model=GetFeatureGeometryInput,
+            use_when="需要提取地图中具体要素的几何图形（GeoJSON）进行进一步空间分析时调用。",
+            provider="browser",
+            domain=CapabilityDomain.SPATIAL_DATA,
+        ),
+    )
+
+
+def _spatial_compliance_tool_specs() -> tuple[ToolSpec, ...]:
+    """Domain 3: Deterministic PostGIS spatial compliance analysis tools."""
+    return (
+        ToolSpec(
+            name="query_spatial_relation",
+            description="Ask PostGIS for an authoritative spatial predicate between two GeoJSON or spatial_regions operands.",
+            input_model=QuerySpatialRelationInput,
+            use_when="需要判断两个地理实体或图斑之间的空间拓扑关系（相交、包含、重叠等）时调用。",
+            result_semantics="返回权威空间谓词计算结果（布尔值或详细关系）。",
+            provider="postgis",
+            domain=CapabilityDomain.SPATIAL_COMPLIANCE,
+        ),
+        ToolSpec(
+            name="create_buffer",
+            description="Ask PostGIS to create a meter-based buffer around a WGS84 coordinate.",
+            input_model=CreateBufferInput,
+            use_when="需要围绕明确经纬度按米生成缓冲区时调用。",
+            result_semantics="返回 PostGIS 生成的 GeoJSON Polygon，并写入 Evidence Ledger。",
+            provider="postgis",
+            domain=CapabilityDomain.SPATIAL_COMPLIANCE,
+        ),
+        ToolSpec(
+            name="spatial_overlay",
+            description="Ask PostGIS to compute intersection, union, or difference for two GeoJSON or spatial_regions operands.",
+            input_model=SpatialOverlayInput,
+            use_when="需要计算两个区域或要素的几何叠加（求交集、并集、差集）时调用。",
+            result_semantics="返回叠加分析后的几何体与面积等统计属性。",
+            provider="postgis",
+            domain=CapabilityDomain.SPATIAL_COMPLIANCE,
+        ),
+    )
+
+
+def _webgis_visualization_tool_specs() -> tuple[ToolSpec, ...]:
+    """Domain 4: WebGIS map state, viewport, and layer rendering control tools."""
+    return (
+        ToolSpec(
+            name="select_region",
+            description="Resolve and select one administrative region in the active browser map, updating the canonical active_region state.",
+            input_model=SelectRegionInput,
+            use_when="用户明确要求切换当前行政区，或区域限定的标准清单/全部/数量问题需要建立查询范围，且当前 active_region 与目标区域不一致时调用。",
+            avoid_when="仅需移动地图视角时使用 locate_map；当前 active_region 已是目标区域时不重复调用。",
+            result_semantics="后端先确定性解析行政区，再由浏览器写入唯一 active_region 并返回包含新 map_context 的收据。",
+            failure_semantics="行政区无法唯一解析时不得向浏览器发出副作用动作。",
+            side_effect=True,
+            provider="browser",
+            domain=CapabilityDomain.WEBGIS_VISUALIZATION,
+        ),
+        ToolSpec(
+            name="render_geojson_layer",
+            description="Request the active browser GIS runtime to render a validated GeoJSON geometry as a user vector layer.",
+            input_model=RenderGeoJsonLayerInput,
+            use_when="PostGIS 或 GeoSQL 已产生需要显示在地图上的 GeoJSON 几何结果时调用。",
+            result_semantics="浏览器创建用户矢量图层并返回稳定 layer_ref 与更新后的 map_context receipt。",
+            side_effect=True,
+            provider="browser",
+            domain=CapabilityDomain.WEBGIS_VISUALIZATION,
+        ),
+        ToolSpec(
+            name="set_layer_visibility",
+            description="Request browser execution to change visibility of a stable layer_ref.",
+            input_model=SetLayerVisibilityInput,
+            use_when="需要显隐地图上的特定图层时调用。",
+            side_effect=True,
+            provider="browser",
+            domain=CapabilityDomain.WEBGIS_VISUALIZATION,
+        ),
+        ToolSpec(
+            name="set_vector_style",
+            description="Request browser execution to update display style of a stable user vector layer_ref.",
+            input_model=SetVectorStyleInput,
+            use_when="需要修改矢量图层的描边、填充、半透明度或点半径等样式时调用。",
+            side_effect=True,
+            provider="browser",
+            domain=CapabilityDomain.WEBGIS_VISUALIZATION,
+        ),
+        ToolSpec(
+            name="fit_vector_layer",
+            description="Request browser execution to fit the active map viewport to a stable user vector layer_ref.",
+            input_model=FitVectorLayerInput,
+            use_when="导入或选择图层后，需要将地图视角平滑缩放到该图层范围时调用。",
+            side_effect=True,
+            provider="browser",
+            domain=CapabilityDomain.WEBGIS_VISUALIZATION,
+        ),
+        ToolSpec(
+            name="locate_map",
+            description="Request browser execution to move the active map viewport to a coordinate.",
+            input_model=LocateMapInput,
+            use_when="需要将地图定位到特定的经纬度坐标中心或缩放级别时调用。",
+            side_effect=True,
+            provider="browser",
+            domain=CapabilityDomain.WEBGIS_VISUALIZATION,
+        ),
+    )
+
+
 def build_default_tool_registry() -> ToolRegistry:
+    """Build the canonical default tool registry grouped by the four capability domains."""
     return ToolRegistry(
         (
-            ToolSpec(
-                name="retrieve_kb",
-                description=(
-                    "Search the product knowledge base for evidence needed to resolve "
-                    "the current information gap. The Controller chooses when and how "
-                    "often to use this tool."
-                ),
-                input_model=RetrieveKbInput,
-                use_when="需要查询知识库以解决当前信息缺失时由 Controller 自主规划调用。",
-                avoid_when="当前会话已存在足够证据，或纯闲聊无需知识库时禁止调用。",
-                result_semantics="将知识库召回的候选文档通过证据账本准入为可引用的 EvidenceItem。",
-                failure_semantics="检索通道全部不可用时抛出异常或返回空结果。",
-                provider="kb",
-            ),
-            ToolSpec(
-                name="list_applicable_standards",
-                description=(
-                    "Deterministically list or count standards applicable to the current active_region. "
-                    "Use this for complete/list/count catalogue questions instead of semantic Top-K retrieval."
-                ),
-                input_model=ListApplicableStandardsInput,
-                use_when="用户问当前行政区有哪些、全部、清单、数量或是否列全标准时调用；可带主题 query 缩小目录。",
-                avoid_when="用户询问某标准具体内容、条款、要求或解释时使用 retrieve_kb，而不是本工具。",
-                result_semantics="返回适用标准目录、eligible_count、unresolved_count、coverage_complete 与分页游标，并写入 Evidence Ledger。",
-                failure_semantics="没有 active_region 时返回失败，不猜测区域。",
-                provider="kb",
-            ),
-            ToolSpec(
-                name="search_evidence_memory",
-                description="Search historical evidence already admitted in this session by query.",
-                input_model=SearchEvidenceMemoryInput,
-                use_when="当前会话有多轮历史证据，且需要主动按语义搜索未在当前轮次直接投影的证据时调用。",
-                avoid_when="当前工作证据已足够或尚未产生任何历史证据时禁止调用。",
-                result_semantics="返回历史证据匹配项列表及 evidence_id，供后续决策或 compose_answer 挑选。",
-                provider="server",
-            ),
-            ToolSpec(
-                name="reuse_evidence",
-                description=(
-                    "Search evidence already admitted in this session and explicitly "
-                    "activate selected matches for the current turn."
-                ),
-                input_model=ReuseEvidenceInput,
-                use_when="搜索历史证据并将其激活进入当前轮次工作证据集。",
-                provider="server",
-            ),
-            ToolSpec(
-                name="import_vector_dataset",
-                description="Request browser execution to import a referenced SHP or GeoJSON dataset into the active WebGIS map.",
-                input_model=ImportVectorDatasetInput,
-                use_when="用户明确要求在地图上加载/导入矢量数据图层时调用。",
-                result_semantics="浏览器端异步解析并渲染新图层，返回包含 layer_ref 的收据。",
-                side_effect=True,
-                provider="browser",
-            ),
-            ToolSpec(
-                name="set_layer_visibility",
-                description="Request browser execution to change visibility of a stable layer_ref.",
-                input_model=SetLayerVisibilityInput,
-                use_when="需要显隐地图上的特定图层时调用。",
-                side_effect=True,
-                provider="browser",
-            ),
-            ToolSpec(
-                name="set_vector_style",
-                description="Request browser execution to update display style of a stable user vector layer_ref.",
-                input_model=SetVectorStyleInput,
-                use_when="需要修改矢量图层的描边、填充、半透明度或点半径等样式时调用。",
-                side_effect=True,
-                provider="browser",
-            ),
-            ToolSpec(
-                name="fit_vector_layer",
-                description="Request browser execution to fit the active map viewport to a stable user vector layer_ref.",
-                input_model=FitVectorLayerInput,
-                use_when="导入或选择图层后，需要将地图视角平滑缩放到该图层范围时调用。",
-                side_effect=True,
-                provider="browser",
-            ),
-            ToolSpec(
-                name="locate_map",
-                description="Request browser execution to move the active map viewport to a coordinate.",
-                input_model=LocateMapInput,
-                use_when="需要将地图定位到特定的经纬度坐标中心或缩放级别时调用。",
-                side_effect=True,
-                provider="browser",
-            ),
-            ToolSpec(
-                name="select_region",
-                description="Resolve and select one administrative region in the active browser map, updating the canonical active_region state.",
-                input_model=SelectRegionInput,
-                use_when="用户明确要求切换当前行政区，或区域限定的标准清单/全部/数量问题需要建立查询范围，且当前 active_region 与目标区域不一致时调用。",
-                avoid_when="仅需移动地图视角时使用 locate_map；当前 active_region 已是目标区域时不重复调用。",
-                result_semantics="后端先确定性解析行政区，再由浏览器写入唯一 active_region 并返回包含新 map_context 的收据。",
-                failure_semantics="行政区无法唯一解析时不得向浏览器发出副作用动作。",
-                side_effect=True,
-                provider="browser",
-            ),
-            ToolSpec(
-                name="inspect_layer_features",
-                description="Inspect a bounded page of feature_ref identities and properties from a stable browser layer_ref.",
-                input_model=InspectLayerFeaturesInput,
-                use_when="需要查看图层内部要素的属性表或分页信息时调用。",
-                provider="browser",
-            ),
-            ToolSpec(
-                name="get_feature_geometry",
-                description="Read exact GeoJSON geometry and properties for one stable browser feature_ref.",
-                input_model=GetFeatureGeometryInput,
-                use_when="需要提取地图中具体要素的几何图形（GeoJSON）进行进一步空间分析时调用。",
-                provider="browser",
-            ),
-            ToolSpec(
-                name="query_spatial_relation",
-                description="Ask PostGIS for an authoritative spatial predicate between two GeoJSON or spatial_regions operands.",
-                input_model=QuerySpatialRelationInput,
-                use_when="需要判断两个地理实体或图斑之间的空间拓扑关系（相交、包含、重叠等）时调用。",
-                result_semantics="返回权威空间谓词计算结果（布尔值或详细关系）。",
-                provider="postgis",
-            ),
-            ToolSpec(
-                name="create_buffer",
-                description="Ask PostGIS to create a meter-based buffer around a WGS84 coordinate.",
-                input_model=CreateBufferInput,
-                use_when="需要围绕明确经纬度按米生成缓冲区时调用。",
-                result_semantics="返回 PostGIS 生成的 GeoJSON Polygon，并写入 Evidence Ledger。",
-                provider="postgis",
-            ),
-            ToolSpec(
-                name="spatial_overlay",
-                description="Ask PostGIS to compute intersection, union, or difference for two GeoJSON or spatial_regions operands.",
-                input_model=SpatialOverlayInput,
-                use_when="需要计算两个区域或要素的几何叠加（求交集、并集、差集）时调用。",
-                result_semantics="返回叠加分析后的几何体与面积等统计属性。",
-                provider="postgis",
-            ),
-            ToolSpec(
-                name="query_geospatial_data",
-                description="Execute a validated GeoQueryPlan without SQL text. Current catalog: spatial_regions; selectable columns: id, adcode, region_name, geometry, created_at; filterable columns exclude geometry.",
-                input_model=GeoQueryPlan,
-                use_when="需要按属性、空间关系、距离或最近邻查询受控空间数据时调用。",
-                result_semantics="返回受限行集并写入 Evidence Ledger；若结果含 geometry，同时返回可渲染 GeoJSON。",
-                provider="postgis",
-            ),
-            ToolSpec(
-                name="render_geojson_layer",
-                description="Request the active browser GIS runtime to render a validated GeoJSON geometry as a user vector layer.",
-                input_model=RenderGeoJsonLayerInput,
-                use_when="PostGIS 或 GeoSQL 已产生需要显示在地图上的 GeoJSON 几何结果时调用。",
-                result_semantics="浏览器创建用户矢量图层并返回稳定 layer_ref 与更新后的 map_context receipt。",
-                side_effect=True,
-                provider="browser",
-            ),
+            *_knowledge_retrieval_tool_specs(),
+            *_spatial_data_tool_specs(),
+            *_spatial_compliance_tool_specs(),
+            *_webgis_visualization_tool_specs(),
         )
     )
+
+
+TOOL_DOMAIN_MAP: Mapping[str, CapabilityDomain] = {
+    spec.name: spec.domain
+    for spec in build_default_tool_registry().specs()
+    if spec.domain is not None
+}

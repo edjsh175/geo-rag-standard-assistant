@@ -1,3 +1,12 @@
+/**
+ * 3D Cesium Browser GIS Runtime (Frozen Boundary per PRD v1.0)
+ *
+ * Scope boundary:
+ * - Kept as a secondary 3D globe preview channel supporting only `locate_map`,
+ *   `select_region`, and `set_layer_visibility`.
+ * - Site-selection compliance workflows (vector import, GeoJSON result rendering,
+ *   style updates, feature inspection) remain exclusively on the 2D OpenLayers path.
+ */
 import type { BrowserMapAction, BrowserMapContext } from './contracts';
 import { GisExecutionError } from './contracts';
 import { useMapStore } from '../store/useMapStore';
