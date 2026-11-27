@@ -59,7 +59,7 @@ class GeoQueryCompiler:
             for field in selected:
                 if field == "geometry":
                     select_parts.append(
-                        "ST_AsGeoJSON(ST_SimplifyPreserveTopology(geometry, 0.001))::json AS geometry"
+                        "ST_AsGeoJSON(ST_SimplifyPreserveTopology(geometry, 0.00001))::json AS geometry"
                     )
                 else:
                     select_parts.append(field)

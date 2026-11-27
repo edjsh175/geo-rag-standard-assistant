@@ -138,11 +138,15 @@ class SpatialRegionRef(BaseModel):
 class SpatialOperand(BaseModel):
     geometry: dict[str, Any] | None = None
     region: SpatialRegionRef | None = None
+    geometry_ref: str | None = Field(None, min_length=1)
 
     @model_validator(mode="after")
     def require_one_operand(self):
-        if (self.geometry is None) == (self.region is None):
-            raise ValueError("operand requires exactly one of geometry or region")
+        provided = sum(
+            item is not None for item in (self.geometry, self.region, self.geometry_ref)
+        )
+        if provided != 1:
+            raise ValueError("operand requires exactly one of geometry, region, or geometry_ref")
         if self.geometry is not None:
             from app.services.spatial_service import validate_geojson_geometry
 
@@ -165,6 +169,8 @@ class SpatialOverlayInput(BaseModel):
 class CreateBufferInput(BaseModel):
     center: tuple[float, float] | None = None
     geometry: dict[str, Any] | None = None
+    geometry_ref: str | None = Field(None, min_length=1)
+    geometry_refs: list[str] | None = Field(None, min_length=1)
     distance_m: float = Field(..., gt=0)
     source_evidence_id: str | None = Field(
         None,
@@ -174,8 +180,14 @@ class CreateBufferInput(BaseModel):
 
     @model_validator(mode="after")
     def validate_buffer_target(self):
-        if (self.center is None) == (self.geometry is None):
-            raise ValueError("create_buffer requires exactly one of center or geometry")
+        provided = sum(
+            item is not None
+            for item in (self.center, self.geometry, self.geometry_ref, self.geometry_refs)
+        )
+        if provided != 1:
+            raise ValueError(
+                "create_buffer requires exactly one of center or geometry (or geometry_ref / geometry_refs)"
+            )
         if self.center is not None:
             lon, lat = self.center
             if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
@@ -184,18 +196,26 @@ class CreateBufferInput(BaseModel):
             from app.services.spatial_service import validate_geojson_geometry
 
             validate_geojson_geometry(self.geometry)
+        if self.geometry_refs is not None:
+            if not all(isinstance(ref, str) and ref.strip() for ref in self.geometry_refs):
+                raise ValueError("geometry_refs must contain non-empty string handles")
         return self
 
 
 class RenderGeoJsonLayerInput(BaseModel):
-    geojson: dict[str, Any]
+    geojson: dict[str, Any] | None = None
+    geometry_ref: str | None = Field(None, min_length=1)
     name: str = Field("Spatial result", min_length=1, max_length=200)
     style: VectorStylePatch | None = None
 
     @model_validator(mode="after")
     def validate_geojson(self):
-        from app.services.spatial_service import validate_geojson_geometry
-        validate_geojson_geometry(self.geojson)
+        if (self.geojson is None) == (self.geometry_ref is None):
+            raise ValueError("render_geojson_layer requires exactly one of geojson or geometry_ref")
+        if self.geojson is not None:
+            from app.services.spatial_service import validate_geojson_geometry
+
+            validate_geojson_geometry(self.geojson)
         return self
 
 

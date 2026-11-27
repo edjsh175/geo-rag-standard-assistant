@@ -8,6 +8,8 @@ from time import monotonic
 from typing import Any, Callable, Mapping
 
 from app.services.agent.evidence import EvidenceLedger
+from app.services.agent.geometry_store import GeometryRefStore
+from app.services.agent.parameter_grounding import verify_distance_grounded_in_evidence
 from app.services.agent.tool_policy import (
     ToolExecutionContext,
     ToolPolicy,
@@ -44,6 +46,14 @@ class RegionSelectionAmbiguous(ToolExecutionError):
 
 class RegionSelectionNotFound(ToolExecutionError):
     """Structured region resolution failure; no browser side effect was emitted."""
+
+
+class _InvalidGeometryRefError(KeyError):
+    """Internal error indicating a geometry_ref handle was not found in GeometryRefStore."""
+
+    def __init__(self, geometry_ref: str) -> None:
+        self.geometry_ref = geometry_ref
+        super().__init__(geometry_ref)
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +155,7 @@ class ToolRuntime:
         geosql_executor: Any | None = None,
         execution_context: ToolExecutionContext | None = None,
         policy: ToolPolicy | None = None,
+        geometry_store: GeometryRefStore | None = None,
     ) -> None:
         self.retrieval_port = retrieval_port
         self.evidence_ledger = evidence_ledger
@@ -158,6 +169,7 @@ class ToolRuntime:
         self.geosql_executor = geosql_executor or GeoQueryExecutor()
         self.execution_context = execution_context or ToolExecutionContext()
         self.policy = policy or ToolPolicy()
+        self.geometry_store = geometry_store or GeometryRefStore()
 
     def validate_call(self, *, call: ToolCall) -> ToolCall:
         """Return the one canonical schema-validated call used by events and execution."""
@@ -351,8 +363,41 @@ class ToolRuntime:
             is_terminal=True,
         )
 
+    def _resolve_geometry_ref(self, geometry_ref: str) -> dict[str, Any]:
+        try:
+            return self.geometry_store.get(str(geometry_ref))
+        except KeyError as exc:
+            raise _InvalidGeometryRefError(str(geometry_ref)) from exc
+
+    def _resolve_spatial_operand(self, operand: Mapping[str, Any]) -> dict[str, Any]:
+        geometry_ref = operand.get("geometry_ref")
+        if geometry_ref is not None:
+            return {"geometry": self._resolve_geometry_ref(str(geometry_ref))}
+        return dict(operand)
+
     @staticmethod
-    def _browser_action(*, call: ToolCall) -> ToolObservation:
+    def _invalid_geometry_ref_observation(*, call: ToolCall, geometry_ref: str) -> ToolObservation:
+        return ToolObservation(
+            tool_call_id=call.tool_call_id,
+            tool_name=call.name,
+            status="failed",
+            payload={
+                "error": f"geometry_ref '{geometry_ref}' does not exist in the current geometry store",
+                "error_code": "INVALID_GEOMETRY_REF",
+            },
+        )
+
+    def _browser_action(self, *, call: ToolCall) -> ToolObservation:
+        action_payload = dict(call.arguments)
+        if call.name == "render_geojson_layer" and action_payload.get("geometry_ref") is not None:
+            geom_ref = str(action_payload["geometry_ref"])
+            try:
+                action_payload["geojson"] = self._resolve_geometry_ref(geom_ref)
+            except _InvalidGeometryRefError as exc:
+                return self._invalid_geometry_ref_observation(
+                    call=call,
+                    geometry_ref=exc.geometry_ref,
+                )
         return ToolObservation(
             tool_call_id=call.tool_call_id,
             tool_name=call.name,
@@ -361,7 +406,7 @@ class ToolRuntime:
                 "map_action": {
                     "type": call.name,
                     "target": "browser_map",
-                    "payload": dict(call.arguments),
+                    "payload": action_payload,
                 }
             },
             is_terminal=True,
@@ -416,18 +461,30 @@ class ToolRuntime:
             )
         try:
             if call.name == "query_spatial_relation":
+                left_operand = self._resolve_spatial_operand(call.arguments["left"])
+                right_operand = self._resolve_spatial_operand(call.arguments["right"])
                 result = await self.spatial_service.query_relation(
-                    left=call.arguments["left"],
-                    right=call.arguments["right"],
+                    left=left_operand,
+                    right=right_operand,
                     relation=str(call.arguments["relation"]),
                 )
             elif call.name == "spatial_overlay":
+                left_operand = self._resolve_spatial_operand(call.arguments["left"])
+                right_operand = self._resolve_spatial_operand(call.arguments["right"])
+                operation = str(call.arguments["operation"])
                 result = await self.spatial_service.overlay(
-                    left=call.arguments["left"],
-                    right=call.arguments["right"],
-                    operation=str(call.arguments["operation"]),
+                    left=left_operand,
+                    right=right_operand,
+                    operation=operation,
                 )
+                if isinstance(result, Mapping) and isinstance(result.get("geometry"), Mapping):
+                    result = dict(result)
+                    result["geometry_ref"] = self.geometry_store.put(
+                        result["geometry"],
+                        label=f"overlay:{operation}",
+                    )
             else:
+                distance_m = float(call.arguments["distance_m"])
                 source_evidence_id = call.arguments.get("source_evidence_id")
                 source_item = None
                 if source_evidence_id is not None:
@@ -445,9 +502,43 @@ class ToolRuntime:
                                 "error_code": "INVALID_SOURCE_EVIDENCE_ID",
                             },
                         )
+                    grounded, grounding_details = verify_distance_grounded_in_evidence(
+                        distance_m=distance_m,
+                        evidence_text=source_item.text,
+                    )
+                    if not grounded:
+                        return ToolObservation(
+                            tool_call_id=call.tool_call_id,
+                            tool_name=call.name,
+                            status="failed",
+                            payload={
+                                "error": (
+                                    f"distance_m={distance_m} is not grounded in "
+                                    f"source_evidence_id '{source_item.evidence_id}'"
+                                ),
+                                "error_code": "PARAMETER_NOT_GROUNDED_IN_EVIDENCE",
+                                "source_evidence_id": source_item.evidence_id,
+                                "distance_m": distance_m,
+                                "grounding": grounding_details,
+                            },
+                        )
 
-                distance_m = float(call.arguments["distance_m"])
-                if call.arguments.get("geometry") is not None:
+                if call.arguments.get("geometry_refs") is not None:
+                    resolved_geoms = [
+                        self._resolve_geometry_ref(str(ref))
+                        for ref in call.arguments["geometry_refs"]
+                    ]
+                    buffer_output = await self.spatial_service.create_buffer(
+                        geometries=resolved_geoms,
+                        distance_m=distance_m,
+                    )
+                elif call.arguments.get("geometry_ref") is not None:
+                    resolved_geom = self._resolve_geometry_ref(str(call.arguments["geometry_ref"]))
+                    buffer_output = await self.spatial_service.create_buffer(
+                        geometry=resolved_geom,
+                        distance_m=distance_m,
+                    )
+                elif call.arguments.get("geometry") is not None:
                     buffer_output = await self.spatial_service.create_buffer(
                         geometry=call.arguments["geometry"],
                         distance_m=distance_m,
@@ -473,10 +564,22 @@ class ToolRuntime:
                         "distance_m": distance_m,
                     }
 
+                if isinstance(result.get("geometry"), Mapping):
+                    result["geometry_ref"] = self.geometry_store.put(
+                        result["geometry"],
+                        label="buffer",
+                    )
+
                 if source_item is not None:
                     result["source_evidence_id"] = source_item.evidence_id
+                    result["parameter_grounding_verified"] = True
                     if source_item.citation_id:
                         result["source_citation_id"] = source_item.citation_id
+        except _InvalidGeometryRefError as exc:
+            return self._invalid_geometry_ref_observation(
+                call=call,
+                geometry_ref=exc.geometry_ref,
+            )
         except Exception as exc:
             return ToolObservation(
                 tool_call_id=call.tool_call_id,
@@ -512,12 +615,21 @@ class ToolRuntime:
             )
 
         geometries = []
+        row_geom_refs: list[str] = []
         row_facts = []
         for raw_row in rows:
             row = dict(raw_row)
             geometry = row.pop("geometry", None)
             if isinstance(geometry, Mapping):
-                geometries.append(dict(geometry))
+                geom_dict = dict(geometry)
+                geometries.append(geom_dict)
+                label_hint = row.get("feature_code") or row.get("adcode") or len(geometries)
+                row_ref = self.geometry_store.put(
+                    geom_dict,
+                    label=f"{plan.target_table}:{label_hint}",
+                )
+                row["geometry_ref"] = row_ref
+                row_geom_refs.append(row_ref)
             row_facts.append(row)
 
         result: dict[str, Any] = {
@@ -531,6 +643,15 @@ class ToolRuntime:
                 geometries[0]
                 if len(geometries) == 1
                 else {"type": "GeometryCollection", "geometries": geometries}
+            )
+            result["geometry_refs"] = row_geom_refs
+            result["geometry_ref"] = (
+                row_geom_refs[0]
+                if len(row_geom_refs) == 1
+                else self.geometry_store.put(
+                    result["geojson"],
+                    label=f"{plan.target_table}:collection",
+                )
             )
 
         evidence = self.evidence_ledger.add_observation(

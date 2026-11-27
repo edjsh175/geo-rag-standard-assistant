@@ -60,7 +60,7 @@ def tool_result_summary(tool_name: str, observation: Any) -> dict[str, Any]:
     single_ev = payload.get("evidence_id")
     if isinstance(single_ev, str) and single_ev.strip():
         summary["evidence_id"] = single_ev.strip()[:128]
-    if tool_name in {"create_buffer", "spatial_overlay", "query_spatial_relation"}:
+    if tool_name in {"create_buffer", "spatial_overlay", "query_spatial_relation", "query_geospatial_data"}:
         result_obj = payload.get("result")
         if isinstance(result_obj, Mapping):
             spatial_fields = {
@@ -78,6 +78,9 @@ def tool_result_summary(tool_name: str, observation: Any) -> dict[str, Any]:
                 "geometry_truncation_notice",
                 "source_evidence_id",
                 "source_citation_id",
+                "geometry_ref",
+                "parameter_grounding_verified",
+                "source_feature_count",
             }
             summary.update(_scalar_fields(result_obj, spatial_fields))
             if isinstance(result_obj.get("result"), bool):
@@ -131,8 +134,8 @@ def public_event_payload(event_type: str, payload: Mapping[str, Any]) -> dict[st
             "get_feature_geometry": {"feature_ref"},
             "query_spatial_relation": {"left", "right", "relation"},
             "spatial_overlay": {"left", "right", "operation"},
-            "create_buffer": {"center", "geometry", "distance_m", "source_evidence_id"},
-            "render_geojson_layer": {"geojson", "name", "style"},
+            "create_buffer": {"center", "geometry", "geometry_ref", "geometry_refs", "distance_m", "source_evidence_id"},
+            "render_geojson_layer": {"geojson", "geometry_ref", "name", "style"},
             "query_geospatial_data": {"operation", "target_table", "select_fields", "filters", "spatial", "limit"},
         }
         allowed_args = tool_argument_fields.get(tool_name, set())
@@ -177,6 +180,8 @@ def public_event_payload(event_type: str, payload: Mapping[str, Any]) -> dict[st
                         if isinstance(value.get('geometry'), Mapping):
                             # Coordinates can be large; the UI needs the operand kind, not the raw geometry.
                             operand['geometry'] = _scalar_fields(value['geometry'], {'type'})
+                        if isinstance(value.get('geometry_ref'), str):
+                            operand['geometry_ref'] = value['geometry_ref'][:128]
                         safe_args[key] = operand
         output["arguments"] = safe_args
     if event_type == "tool_completed":

@@ -949,8 +949,8 @@ async def test_query_geospatial_data_executes_controlled_plan_and_admits_evidenc
     result = observation.payload["result"]
     assert result["row_count"] == 2
     assert result["rows"] == [
-        {"adcode": "510100", "region_name": "Chengdu"},
-        {"adcode": "510000", "region_name": "Sichuan"},
+        {"adcode": "510100", "region_name": "Chengdu", "geometry_ref": "geom_01"},
+        {"adcode": "510000", "region_name": "Sichuan", "geometry_ref": "geom_02"},
     ]
     assert result["geojson"]["type"] == "GeometryCollection"
     assert len(result["geojson"]["geometries"]) == 2

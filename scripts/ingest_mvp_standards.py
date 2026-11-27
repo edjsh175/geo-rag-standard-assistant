@@ -74,7 +74,7 @@ MVP_STANDARDS: tuple[MvpStandardSpec, ...] = (
         release_unit="成都市人民政府",
         application_scope="四川省成都市（覆盖双流区510116等区市县）",
         scope_type="admin_region",
-        scope_adcode="510000",
+        scope_adcode="510100",
     ),
 )
 
@@ -196,19 +196,32 @@ async def run() -> None:
         upserted = await applicability_svc.apply_bootstrap(facts)
         print(f"[APPLICABILITY] Upserted {upserted} applicability facts (total chunks={total_inserted})")
 
-        # Verify applicability listing for Sichuan Province (510000) and non-leakage to Gansu (620000)
-        scope_sc = StandardScopeConstraint(adcode="510000", region_name="四川省")
-        scope_gs = StandardScopeConstraint(adcode="620000", region_name="甘肃省")
-        cat = await applicability_svc.list_applicable_standards(scope=scope_sc, query="公路")
-        print("[VERIFY_CATALOGUE_SICHUAN_HIGHWAY]:", [(i.get("standard_code"), i.get("title") or i.get("document_name")) for i in cat.get("items", [])])
-        cat_rv_sc = await applicability_svc.list_applicable_standards(scope=scope_sc, query="河道")
-        print("[VERIFY_CATALOGUE_SICHUAN_RIVER]:", [(i.get("standard_code"), i.get("title") or i.get("document_name")) for i in cat_rv_sc.get("items", [])])
-        cat_rv_gs = await applicability_svc.list_applicable_standards(scope=scope_gs, query="河道")
+        # Verify three-tier spatial containment (510000 -> 510100 -> 510116)
+        # and intra-province cross-city isolation (510700 Mianyang) + cross-province isolation (620000 Gansu)
+        scope_chengdu = StandardScopeConstraint(adcode="510100", region_name="成都市")
+        scope_shuangliu = StandardScopeConstraint(adcode="510116", region_name="成都市双流区")
+        scope_mianyang = StandardScopeConstraint(adcode="510700", region_name="绵阳市")
+        scope_gansu = StandardScopeConstraint(adcode="620000", region_name="甘肃省")
+
+        cat_hw_sl = await applicability_svc.list_applicable_standards(scope=scope_shuangliu, query="公路")
+        print("[VERIFY_CATALOGUE_SHUANGLIU_HIGHWAY]:", [(i.get("standard_code"), i.get("title") or i.get("document_name")) for i in cat_hw_sl.get("items", [])])
+        cat_rv_sl = await applicability_svc.list_applicable_standards(scope=scope_shuangliu, query="河道")
+        print("[VERIFY_CATALOGUE_SHUANGLIU_RIVER]:", [(i.get("standard_code"), i.get("title") or i.get("document_name")) for i in cat_rv_sl.get("items", [])])
+        cat_rv_cd = await applicability_svc.list_applicable_standards(scope=scope_chengdu, query="河道")
+        print("[VERIFY_CATALOGUE_CHENGDU_RIVER]:", [(i.get("standard_code"), i.get("title") or i.get("document_name")) for i in cat_rv_cd.get("items", [])])
+        cat_hw_my = await applicability_svc.list_applicable_standards(scope=scope_mianyang, query="公路")
+        print("[VERIFY_CATALOGUE_MIANYANG_HIGHWAY]:", [(i.get("standard_code"), i.get("title") or i.get("document_name")) for i in cat_hw_my.get("items", [])])
+        cat_rv_my = await applicability_svc.list_applicable_standards(scope=scope_mianyang, query="河道")
+        print("[VERIFY_CATALOGUE_MIANYANG_RIVER]:", [(i.get("standard_code"), i.get("title") or i.get("document_name")) for i in cat_rv_my.get("items", [])])
+        cat_rv_gs = await applicability_svc.list_applicable_standards(scope=scope_gansu, query="河道")
         print("[VERIFY_CATALOGUE_GANSU_RIVER]:", [(i.get("standard_code"), i.get("title") or i.get("document_name")) for i in cat_rv_gs.get("items", [])])
 
-        assert any(i["standard_code"] == "GWY-593" for i in cat.get("items", [])), "Expected GWY-593 in Sichuan catalogue"
-        assert any(i["standard_code"] == "DB5101-RIVER-2016" for i in cat_rv_sc.get("items", [])), "Expected Chengdu river regulation in Sichuan catalogue"
-        assert all(i["standard_code"] != "DB5101-RIVER-2016" for i in cat_rv_gs.get("items", [])), "Chengdu river regulation must NOT leak to Gansu"
+        assert any(i["standard_code"] == "GWY-593" for i in cat_hw_sl.get("items", [])), "Expected GWY-593 in Shuangliu (510116) catalogue"
+        assert any(i["standard_code"] == "DB5101-RIVER-2016" for i in cat_rv_sl.get("items", [])), "Expected Chengdu river regulation (510100) to cover Shuangliu (510116)"
+        assert any(i["standard_code"] == "DB5101-RIVER-2016" for i in cat_rv_cd.get("items", [])), "Expected Chengdu river regulation in Chengdu (510100) catalogue"
+        assert any(i["standard_code"] == "GWY-593" for i in cat_hw_my.get("items", [])), "Expected GWY-593 in Mianyang (510700) catalogue"
+        assert all(i["standard_code"] != "DB5101-RIVER-2016" for i in cat_rv_my.get("items", [])), "Chengdu river regulation (510100) must NOT leak to Mianyang (510700)"
+        assert all(i["standard_code"] != "DB5101-RIVER-2016" for i in cat_rv_gs.get("items", [])), "Chengdu river regulation must NOT leak to Gansu (620000)"
 
         # Verify live vector top-3 retrieval
         q_emb = (await llm_config.get_embeddings(["成都市双流区高速公路建筑控制区安全退距是多少米"]))[0]

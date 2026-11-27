@@ -167,28 +167,33 @@ async def prepare_expansion_b_fixtures() -> tuple[dict[str, Any], dict[str, Any]
 
 
 async def run_experiment_1_retrieval_ablation() -> dict[str, Any]:
-    """Compare raw pgvector Top-5 vs StandardApplicability-filtered Top-5 across 20 explicit & implicit region queries."""
+    """Compare raw pgvector Top-5 vs StandardApplicability-filtered Top-5 across 24 3-level region queries (pure legal text)."""
     queries = [
-        # Explicit Sichuan-scoped queries (adcode=510000)
-        ("成都市双流区河道管理范围和护堤地退距是多少米", "510000", "四川省", {"DB5101-RIVER-2016"}),
-        ("成都市河道堤防安全保护区外延距离规定", "510000", "四川省", {"DB5101-RIVER-2016"}),
-        ("四川省高速公路建筑控制区退距标准是多少米", "510000", "四川省", {"GWY-593"}),
-        ("成都市国道省道县道建筑控制区最小距离", "510000", "四川省", {"GWY-593"}),
-        ("四川省城市市区高速铁路安全保护区退距要求", "510000", "四川省", {"GWY-639"}),
-        ("双流区锦江和区县管理河道护堤地宽度标准", "510000", "四川省", {"DB5101-RIVER-2016"}),
-        # Implicit-region queries under Sichuan map active_region (NO province/city name in query!)
-        ("区县管理河道护堤地外坡脚退让宽度是多少米", "510000", "四川省", {"DB5101-RIVER-2016"}),
-        ("河道堤防安全保护区范围护堤地以外划定多少米", "510000", "四川省", {"DB5101-RIVER-2016"}),
-        ("有堤防河段管理范围和护堤地退距规定", "510000", "四川省", {"DB5101-RIVER-2016"}),
-        ("新建项目在公路建筑控制区外缘退距要求", "510000", "四川省", {"GWY-593"}),
-        ("高速铁路与普通铁路安全保护区退距标准", "510000", "四川省", {"GWY-639"}),
-        # Explicit Gansu-scoped queries (adcode=620000)
+        # District-level Shuangliu (510116 -> covered by 510100 Chengdu & 510000 Sichuan & nationwide)
+        ("成都市双流区河道管理范围和护堤地退距是多少米", "510116", "成都市双流区", {"DB5101-RIVER-2016"}),
+        ("成都市河道堤防安全保护区外延距离规定", "510116", "成都市双流区", {"DB5101-RIVER-2016"}),
+        ("四川省高速公路建筑控制区退距标准是多少米", "510116", "成都市双流区", {"GWY-593"}),
+        ("成都市国道省道县道建筑控制区最小距离", "510116", "成都市双流区", {"GWY-593"}),
+        ("四川省城市市区高速铁路安全保护区退距要求", "510116", "成都市双流区", {"GWY-639"}),
+        ("双流区锦江和区县管理河道护堤地宽度标准", "510116", "成都市双流区", {"DB5101-RIVER-2016"}),
+        # Implicit-region queries under Shuangliu active_region (510116, NO region name in query)
+        ("区县管理河道护堤地外坡脚退让宽度是多少米", "510116", "成都市双流区", {"DB5101-RIVER-2016"}),
+        ("河道堤防安全保护区范围护堤地以外划定多少米", "510116", "成都市双流区", {"DB5101-RIVER-2016"}),
+        ("有堤防河段管理范围和护堤地退距规定", "510116", "成都市双流区", {"DB5101-RIVER-2016"}),
+        ("新建项目在公路建筑控制区外缘退距要求", "510116", "成都市双流区", {"GWY-593"}),
+        ("高速铁路与普通铁路安全保护区退距标准", "510116", "成都市双流区", {"GWY-639"}),
+        # Intra-province cross-city control: Mianyang (510700, same Sichuan province, must NOT hit Chengdu DB5101-RIVER-2016!)
+        ("绵阳市高速公路建筑控制区退距标准是多少米", "510700", "绵阳市", {"GWY-593"}),
+        ("绵阳市铁路线路安全保护区范围规定", "510700", "绵阳市", {"GWY-639"}),
+        ("公路建筑控制区内禁止修建建筑物规定", "510700", "绵阳市", {"GWY-593"}),
+        ("铁路线路两侧安全保护区距离标准", "510700", "绵阳市", {"GWY-639"}),
+        # Cross-province Gansu (620000)
         ("甘肃省河湖及水利工程土地划界护堤地宽度标准", "620000", "甘肃省", {"DB62/T 446-2019", "DB62_T 446-2019"}),
         ("甘肃省河道保护范围平原区和山丘区划定距离", "620000", "甘肃省", {"DB62/T 446-2019", "DB62_T 446-2019"}),
         ("甘肃省架空电力线保护范围和水平安全距离", "620000", "甘肃省", {"DB62/T 446-2019", "DB62_T 446-2019"}),
         ("甘肃省高速公路建筑控制区退距标准是多少米", "620000", "甘肃省", {"GWY-593"}),
         ("甘肃省铁路线路安全保护区范围规定", "620000", "甘肃省", {"GWY-639"}),
-        # Implicit-region queries under Gansu map active_region (NO province name in query!)
+        # Implicit-region queries under Gansu active_region (620000, NO province name in query)
         ("一级河道护堤地宽度和平原区保护范围划定多少米", "620000", "甘肃省", {"DB62/T 446-2019", "DB62_T 446-2019"}),
         ("城市规划区内湖泊管理范围以外保护范围和控制区距离", "620000", "甘肃省", {"DB62/T 446-2019", "DB62_T 446-2019"}),
         ("供水工程管道保护范围中心线两侧外延多少米", "620000", "甘肃省", {"DB62/T 446-2019", "DB62_T 446-2019"}),
@@ -203,17 +208,31 @@ async def run_experiment_1_retrieval_ablation() -> dict[str, Any]:
             )
         ).fetchall()
     scope_map = {r[0]: (r[1], r[2]) for r in sa_rows}
-    db_prefix_re = re.compile(r"^db\s*(\d{2})", re.IGNORECASE)
+    db_prefix_re = re.compile(r"^db\s*(\d{2,6})", re.IGNORECASE)
+
+    def _adcode_covers(scope_adcode: str, target_adcode: str) -> bool:
+        if scope_adcode == target_adcode:
+            return True
+        if scope_adcode.endswith("0000") and scope_adcode[:2] == target_adcode[:2]:
+            return True
+        if scope_adcode.endswith("00") and scope_adcode[:4] == target_adcode[:4]:
+            return True
+        return False
 
     def is_cross_region_fp(std_code: str, target_adcode: str) -> bool:
         info = scope_map.get(std_code)
         if info:
             scope_type, scope_adcode = info
-            return scope_type == "admin_region" and scope_adcode is not None and scope_adcode[:2] != target_adcode[:2]
-        # Fallback: detect unindexed local DB standards by 2-digit provincial code prefix (e.g. DB13 -> Hebei)
+            if scope_type == "nationwide":
+                return False
+            if scope_type == "admin_region" and scope_adcode:
+                return not _adcode_covers(scope_adcode, target_adcode)
+        # Fallback: detect local DB standards by 2/4/6-digit administrative code prefix
         m = db_prefix_re.match(std_code.strip())
         if m:
-            return m.group(1) != target_adcode[:2]
+            digits = m.group(1)
+            padded = digits.ljust(6, "0")[:6]
+            return not _adcode_covers(padded, target_adcode)
         return False
 
     def matches_expected(std_code: str, expected: set[str]) -> bool:
@@ -369,17 +388,31 @@ async def run_experiment_2_compliance_pipeline(
     )
     assert bad_obs.status == "failed" and bad_obs.payload.get("error_code") == "INVALID_SOURCE_EVIDENCE_ID"
 
-    # 2b. Grounded source_evidence_id succeeds & binds evidence
+    # 2a-2. Valid source_evidence_id with mismatched/hallucinated distance_m=88 MUST fail-close (Parameter Grounding Guard)
+    wrong_param_obs = await runtime.execute(
+        turn_id="exp2-turn",
+        call=ToolCall(
+            tool_call_id="exp2-wrong-dist",
+            name="create_buffer",
+            arguments={"geometry": road_geom, "distance_m": 88.0, "source_evidence_id": std_ev.evidence_id},
+        ),
+    )
+    assert wrong_param_obs.status == "failed" and wrong_param_obs.payload.get("error_code") == "PARAMETER_NOT_GROUNDED_IN_EVIDENCE"
+
+    # 2b. Grounded source_evidence_id + matching distance_m=30 succeeds via geometry_ref handle & binds evidence
+    road_ref = runtime.geometry_store.put(road_geom, label="OSM-HW-170481284")
     good_obs = await runtime.execute(
         turn_id="exp2-turn",
         call=ToolCall(
             tool_call_id="exp2-good-ev",
             name="create_buffer",
-            arguments={"geometry": road_geom, "distance_m": 30.0, "source_evidence_id": std_ev.evidence_id},
+            arguments={"geometry_ref": road_ref, "distance_m": 30.0, "source_evidence_id": std_ev.evidence_id},
         ),
     )
     assert good_obs.status == "ok", f"Unexpected status: {good_obs}"
     assert good_obs.payload["result"]["source_evidence_id"] == std_ev.evidence_id
+    assert good_obs.payload["result"]["parameter_grounding_verified"] is True
+    assert good_obs.payload["result"].get("geometry_ref")
     buf_geom = good_obs.payload["result"]["geometry"]
 
     # 2c. Evaluate 3 real scenarios
@@ -424,7 +457,10 @@ async def run_experiment_2_compliance_pipeline(
     return {
         "hallucinated_evidence_blocked": True,
         "hallucinated_error_code": bad_obs.payload.get("error_code"),
+        "wrong_parameter_blocked": True,
+        "wrong_parameter_error_code": wrong_param_obs.payload.get("error_code"),
         "grounded_evidence_id": std_ev.evidence_id,
+        "geometry_ref_verified": True,
         "cases": cases,
     }
 
@@ -491,25 +527,28 @@ def render_markdown_report(exp1: dict[str, Any], exp2: dict[str, Any], exp3: dic
         "",
         "---",
         "",
-        "## 实验一：空间适用性约束（`StandardApplicability`）检索消融实验",
+        "## 实验一：省-市-区三级空间适用性约束（`StandardApplicability`）检索消融实验",
         "",
-        f"在本地真实 `policy_chunks` 向量库上，针对四川省（`510000`）与甘肃省（`620000`）共 **{exp1['query_count']} 条**区域合规查询，对比纯 pgvector 语义检索与加入 `StandardApplicability` 空间适用性过滤后的 Top-5 表现：",
+        f"在已剥离手写速查表、仅保留纯净公开法规原文的本地真实 `policy_chunks` 向量库上，针对 **成都市双流区（`510116`）**、同省跨市对照 **四川省绵阳市（`510700`）** 与跨省对照 **甘肃省（`620000`）** 共 **{exp1['query_count']} 条**显式/隐式区域查询，对比纯 pgvector 语义检索与加入 `StandardApplicability` 空间适用性过滤后的 Top-5 表现：",
         "",
-        "| 检索策略 | Top-5 目标规范命中率 (%) | MRR | 跨省误召回切片数 / 总切片数 | 跨省误召回率 (%) |",
+        "| 检索策略 | Top-5 目标规范命中率 (%) | MRR | 跨区误召回切片数 / 总切片数 | 跨区误召回率 (%) |",
         "| :--- | ---: | ---: | ---: | ---: |",
         f"| Baseline：纯 pgvector 检索（无空间适用性过滤） | {exp1['baseline_hit_at_5']}% | {exp1['baseline_mrr']} | {exp1['baseline_fp_chunks']} / {exp1['total_eval_chunks']} | **{exp1['baseline_cross_region_fp_rate_pct']}%** |",
-        f"| Ours：pgvector + `StandardApplicability` 空间过滤 | **{exp1['scoped_hit_at_5']}%** | **{exp1['scoped_mrr']}** | {exp1['scoped_fp_chunks']} / {exp1['total_eval_chunks']} | **{exp1['scoped_cross_region_fp_rate_pct']}%** |",
+        f"| Ours：pgvector + `StandardApplicability` 三级空间过滤 | **{exp1['scoped_hit_at_5']}%** | **{exp1['scoped_mrr']}** | {exp1['scoped_fp_chunks']} / {exp1['total_eval_chunks']} | **{exp1['scoped_cross_region_fp_rate_pct']}%** |",
         "",
-        "> **实验结论**：引入 `StandardApplicability` 行政区空间适用性过滤后，跨省地方标准误召回率从 "
-        f"`{exp1['baseline_cross_region_fp_rate_pct']}%` 降至 **`{exp1['scoped_cross_region_fp_rate_pct']}%`**，有效杜绝了“查四川省却召回甘肃/江苏等外省地标”的跨区合规风险。",
+        "> **实验结论**：引入 `StandardApplicability` 省-市-区三级空间适用性过滤后，Top-5 目标命中率由 "
+        f"`{exp1['baseline_hit_at_5']}%` 提升至 **`{exp1['scoped_hit_at_5']}%`**，MRR 由 `{exp1['baseline_mrr']}` 提升至 **`{exp1['scoped_mrr']}`**，跨省/同省跨市地方标准误召回率从 "
+        f"`{exp1['baseline_cross_region_fp_rate_pct']}%` 降至 **`{exp1['scoped_cross_region_fp_rate_pct']}%`**（例如查双流区 `510116` 精准命中成都市河道规章，查同省绵阳市 `510700` 则严格不泄露成都地标）。",
         "",
         "---",
         "",
-        "## 实验二：工具执行边界与 PostGIS 空间合规引擎确定性验证（含参数溯源约束）",
+        "## 实验二：工具执行边界与 PostGIS 空间合规引擎确定性验证（含数值-原文一致性守卫与 `geometry_ref`）",
         "",
-        "本实验直接通过后端 `ToolRuntime`、`EvidenceLedger` 与真实 PostGIS `SpatialService` 执行确定性验证（不含外部 LLM 网络延迟波动），检验工具参数溯源防幻觉边界与单约束/双约束空间叠加计算准确性：",
+        "本实验直接通过后端 `ToolRuntime`、`GeometryRefStore`、`ParameterGroundingGuard`、`EvidenceLedger` 与真实 PostGIS `SpatialService` 执行确定性验证（不含外部 LLM 网络延迟波动），检验两层防幻觉守卫与单/双约束空间叠加计算准确性：",
         "",
-        f"- **工具参数幻觉拦截测试**：向 `ToolRuntime.create_buffer` 传入伪造 `source_evidence_id='hallucinated-ev-999'`，系统 100% 触发 fail-close 阻断（`error_code={exp2['hallucinated_error_code']}`），未执行 PostGIS 计算；传入真实检索证据 `{exp2['grounded_evidence_id']}` 时正常生成缓冲带并写入 Evidence Ledger。",
+        f"- **防幻觉守卫 ①（伪造 ID 拦截）**：传入伪造 `source_evidence_id='hallucinated-ev-999'`，100% 触发 fail-close 阻断（`error_code={exp2['hallucinated_error_code']}`）；",
+        f"- **防幻觉守卫 ②（数值-原文一致性守卫）**：绑定真实《公路安全保护条例》第十一条 `evidence_id` 但故意错填 `distance_m=88.0`，100% 触发 fail-close 阻断（`error_code={exp2['wrong_parameter_error_code']}`）；",
+        f"- **句柄流转验证**：通过后端 `geometry_ref` 句柄传入真实 `京昆高速` 线要素并绑定 `{exp2['grounded_evidence_id']}` + `distance_m=30.0`，验证通过（`parameter_grounding_verified=True`）且无需 LLM 搬运原始坐标。",
         "",
         "| 测试场景（双流区） | 原地块面积 ($\\text{m}^2$) | 压占面积 ($\\text{m}^2$) | 压占占比 (%) | 扣减后合规净用地 ($\\text{m}^2$) | 判定结论 |",
         "| :--- | ---: | ---: | ---: | ---: | :---: |",

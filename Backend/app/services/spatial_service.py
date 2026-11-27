@@ -4,7 +4,7 @@
 
 import json
 import logging
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Sequence
 import asyncio
 
 from app.core.database import db_manager
@@ -503,15 +503,18 @@ class SpatialService:
         distance: Optional[float] = None,
         *,
         geometry: Optional[Dict[str, Any]] = None,
+        geometries: Optional[Sequence[Dict[str, Any]]] = None,
         distance_m: Optional[float] = None,
     ) -> Dict[str, Any]:
         """基于 PostGIS 真实地理坐标系 (geography) 计算米级缓冲区。
 
         - 传入 `center` 时保持向后兼容，直接返回缓冲区 GeoJSON 几何体；
-        - 传入 `geometry`（Point/LineString/Polygon 等）时返回结构化结果，含 `geometry`、`distance_m`、`area_m2`、`bbox`。
+        - 传入 `geometry`（Point/LineString/Polygon 等）时返回结构化结果，含 `geometry`、`distance_m`、`area_m2`、`bbox`；
+        - 传入 `geometries`（多条同类管控要素）时先在 PostGIS 中 `ST_Union` 聚合后再做测地缓冲，并返回 `source_feature_count`。
         """
-        if (center is None) == (geometry is None):
-            raise ValueError("create_buffer requires exactly one of center or geometry")
+        provided_targets = sum(x is not None for x in (center, geometry, geometries))
+        if provided_targets != 1:
+            raise ValueError("create_buffer requires exactly one of center, geometry, or geometries")
 
         effective_distance = distance_m if distance_m is not None else distance
         if effective_distance is None or float(effective_distance) <= 0:
@@ -519,6 +522,50 @@ class SpatialService:
         dist_val = float(effective_distance)
 
         from sqlalchemy import text
+
+        if geometries is not None:
+            geom_list = list(geometries)
+            if not geom_list:
+                raise ValueError("geometries must be a non-empty sequence")
+            geom_exprs: List[str] = []
+            params: Dict[str, Any] = {"distance": dist_val}
+            for idx, item in enumerate(geom_list):
+                validate_geojson_geometry(item)
+                param_name = f"geojson_{idx}"
+                geom_exprs.append(f"ST_SetSRID(ST_GeomFromGeoJSON(:{param_name}), 4326)")
+                params[param_name] = json.dumps(item, ensure_ascii=False)
+            union_expr = f"ST_Union(ARRAY[{', '.join(geom_exprs)}])"
+            sql = text(
+                f"""
+                WITH buf AS (
+                    SELECT ST_Buffer(
+                        ({union_expr})::geography,
+                        :distance
+                    )::geometry AS geom
+                )
+                SELECT
+                    ST_AsGeoJSON(geom)::json AS geometry,
+                    CASE WHEN geom IS NULL OR ST_IsEmpty(geom) THEN 0
+                        ELSE ST_Area(geom::geography) END AS area_m2,
+                    CASE WHEN geom IS NULL THEN NULL
+                        ELSE json_build_array(ST_XMin(geom), ST_YMin(geom), ST_XMax(geom), ST_YMax(geom))
+                    END AS bbox
+                FROM buf
+                """
+            )
+            async with db_manager.get_postgres_session() as session:
+                row = (await session.execute(sql, params)).mappings().one()
+            geom = row.get("geometry")
+            if geom is None:
+                raise RuntimeError("failed to generate buffer geometry")
+            return {
+                "operation": "buffer",
+                "geometry": geom,
+                "distance_m": dist_val,
+                "area_m2": float(row.get("area_m2") or 0.0),
+                "bbox": row.get("bbox"),
+                "source_feature_count": len(geom_list),
+            }
 
         if geometry is not None:
             validate_geojson_geometry(geometry)
