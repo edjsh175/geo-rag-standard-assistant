@@ -57,6 +57,31 @@ def tool_result_summary(tool_name: str, observation: Any) -> dict[str, Any]:
         value = payload.get(count_key)
         if isinstance(value, int) and not isinstance(value, bool):
             summary[count_key] = max(0, value)
+    single_ev = payload.get("evidence_id")
+    if isinstance(single_ev, str) and single_ev.strip():
+        summary["evidence_id"] = single_ev.strip()[:128]
+    if tool_name in {"create_buffer", "spatial_overlay", "query_spatial_relation"}:
+        result_obj = payload.get("result")
+        if isinstance(result_obj, Mapping):
+            spatial_fields = {
+                "operation",
+                "relation",
+                "distance_m",
+                "area_m2",
+                "left_area_m2",
+                "overlap_area_m2",
+                "overlap_ratio_pct",
+                "net_usable_area_m2",
+                "deducted_area_m2",
+                "is_overlapping",
+                "geometry_truncated",
+                "geometry_truncation_notice",
+                "source_evidence_id",
+                "source_citation_id",
+            }
+            summary.update(_scalar_fields(result_obj, spatial_fields))
+            if isinstance(result_obj.get("result"), bool):
+                summary["result"] = result_obj["result"]
     if observation.status == "browser_execution_required":
         summary["browser_handoff"] = "pending"
     if observation.status in {"failed", "denied"}:
@@ -106,7 +131,7 @@ def public_event_payload(event_type: str, payload: Mapping[str, Any]) -> dict[st
             "get_feature_geometry": {"feature_ref"},
             "query_spatial_relation": {"left", "right", "relation"},
             "spatial_overlay": {"left", "right", "operation"},
-            "create_buffer": {"center", "distance_m"},
+            "create_buffer": {"center", "geometry", "distance_m", "source_evidence_id"},
             "render_geojson_layer": {"geojson", "name", "style"},
             "query_geospatial_data": {"operation", "target_table", "select_fields", "filters", "spatial", "limit"},
         }
@@ -138,7 +163,7 @@ def public_event_payload(event_type: str, payload: Mapping[str, Any]) -> dict[st
                             if isinstance(value.get(name), Mapping)
                         }
                         safe_args[key].update(_scalar_fields(value, {'radius'}))
-                    elif key == 'geojson':
+                    elif key in {'geojson', 'geometry'}:
                         safe_args[key] = _scalar_fields(value, {'type'})
                     elif key == 'spatial':
                         spatial = _scalar_fields(value, {'distance_m'})

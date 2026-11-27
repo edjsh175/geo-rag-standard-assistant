@@ -76,6 +76,24 @@ const asFiniteNumber = (value: unknown): number | undefined => {
 
 const round2 = (value: number): number => Math.round(value * 100) / 100;
 
+export const sanitizeClauseSummary = (raw: string): string => {
+  if (!raw) return '';
+  const cleaned = raw
+    // Strip HTML tags such as <table><tr><td ...> from MinerU OCR excerpts
+    .replace(/<[^>]+>/g, ' ')
+    // Strip Markdown heading prefixes, bold/italic markers, and table pipes
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/[*_`~]/g, '')
+    .replace(/\|/g, ' ')
+    // Normalize common LaTeX distance/unit fragments into readable text
+    .replace(/\\mathrm\{([^}]*)\}/g, '$1')
+    .replace(/\^\{?\\sim\}?/g, '~')
+    .replace(/\$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length > 160 ? `${cleaned.slice(0, 159)}…` : cleaned;
+};
+
 export const formatComplianceArea = (areaM2: number): string => {
   const safe = Math.max(0, Number.isFinite(areaM2) ? areaM2 : 0);
   if (safe >= 10_000) {
@@ -289,7 +307,7 @@ const extractRules = (
       standardCode: codeMatch ? codeMatch[0].trim() : undefined,
       standardTitle: title,
       regionScope: inferRegionScope(title, excerpt, activeRegionName),
-      clauseSummary: excerpt || '已命中相关规划规范条款，点击查看完整原文。',
+      clauseSummary: sanitizeClauseSummary(excerpt) || '已命中相关规划规范条款，点击查看完整原文。',
       parameterName: inferParameterName(title, excerpt),
       parameterValueM: Number.isFinite(paramMeters) ? paramMeters : undefined,
     });
@@ -345,7 +363,7 @@ const extractRules = (
             typeof rec.region_scope === 'string'
               ? rec.region_scope
               : inferRegionScope(title, excerpt, activeRegionName),
-          clauseSummary: excerpt || '已通过知识库召回适用规范依据。',
+          clauseSummary: sanitizeClauseSummary(excerpt) || '已通过知识库召回适用规范依据。',
           parameterName: inferParameterName(title, excerpt),
           parameterValueM: Number.isFinite(paramMeters) ? paramMeters : undefined,
         });

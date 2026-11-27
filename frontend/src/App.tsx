@@ -672,7 +672,7 @@ export default function App() {
             <motion.div
               key="compliance-result-panel"
               className={cn(
-                "absolute top-[80px] bottom-6 z-20",
+                "absolute top-[80px] bottom-20 z-20",
                 uiInteractive ? 'pointer-events-auto' : 'pointer-events-none'
               )}
               style={{

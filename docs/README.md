@@ -23,6 +23,9 @@ docs/
 │  ├─ DEPLOY.md                              # 单机/非 Docker 环境部署指南
 │  ├─ AUTH_BOOT_DEPLOY.md                    # 认证门禁与启动页部署说明
 │  └─ RELEASE_WORKFLOW.md                    # 前后端发布流水线与核验流程
+├─ thesis/                                   # 毕业论文大纲、实验实测报告与答辩就绪材料
+│  ├─ THESIS-OUTLINE-AND-READINESS.md        # 六章论文目录映射与答辩高频问题应答
+│  └─ EXPERIMENTS-REPORT.md                  # 三组实时数据库量化实验实测报告
 ├─ screenshots/                              # 演示与文档引用截图（与 README 联动）
 └─ archive/                                  # 只读历史归档（不再新增活跃设计）
    ├─ superpowers/                           # 历史 specs / plans / baselines
@@ -39,6 +42,7 @@ docs/
 | 产品需求、场景规格、语料/数据审计 | `docs/prd/` | `PRD-vN-<topic>.md` 或 `<TOPIC>-AUDIT.md`（全大写或 kebab-case） | 必须与论文主路径和真实数据/语料一致，禁止编造指标 |
 | 架构设计、能力域边界、前后端契约、实施方案 | `docs/architecture/` | `UPPER-KEBAB-CASE.md` | 必须标注涉及的真实文件路径、接口契约与验证方式 |
 | 部署、认证、数据库迁移操作手册、发布指南 | `docs/ops/` | `UPPER-KEBAB-CASE.md` | 严禁写入真实密钥、内网密码或本机盘符绝对路径 |
+| 论文大纲、实测实验报告、答辩就绪材料 | `docs/thesis/` | `UPPER-KEBAB-CASE.md` | 全部实验指标必须由可复现脚本真实跑出，严禁编造 |
 | 阶段交接报告 | `docs/` | `HANDOVER-<milestone>.md` | 需附变更清单、真实测试结果与遗留风险 |
 | 已完成/已过时的计划、草稿、旧评审与日志 | `docs/archive/` | `YYYY-MM-DD-<topic>.md`（保留原日期前缀） | 只读归档；禁止把新文档直接堆在 `docs/` 根目录或仓库根目录 |
 
@@ -69,3 +73,7 @@ docs/
 - [AUTH_BOOT_DEPLOY.md](./ops/AUTH_BOOT_DEPLOY.md) — 认证与启动加载页配置说明
 - [RELEASE_WORKFLOW.md](./ops/RELEASE_WORKFLOW.md) — 发布操作与验证清单
 - [HANDOVER-foundation-cleanup.md](./HANDOVER-foundation-cleanup.md) — 本次地基夯实与全面梳理总交接报告
+
+### 论文与实验（`docs/thesis/`）
+- [THESIS-OUTLINE-AND-READINESS.md](./thesis/THESIS-OUTLINE-AND-READINESS.md) — 六章毕业论文目录映射与答辩就绪材料
+- [EXPERIMENTS-REPORT.md](./thesis/EXPERIMENTS-REPORT.md) — 三组实时量化实验实测报告（空间适用性消融 / 合规管线 / 测地与投影精度）
