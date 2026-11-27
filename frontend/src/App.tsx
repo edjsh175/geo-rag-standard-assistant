@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   Layers,
   ArrowLeft,
@@ -13,17 +13,30 @@ import {
   Moon,
   LogOut,
   Maximize2,
-  Minimize2
+  Minimize2,
+  BookOpen,
+  ShieldCheck,
+  PanelRightOpen
 } from 'lucide-react';
 import { motion, AnimatePresence, useReducedMotion } from 'motion/react';
 import CesiumGlobe from './components/CesiumGlobe';
 import OpenLayersMap from './components/OpenLayersMap';
 import BootScreen from './components/BootScreen';
 import Chat from './components/Chat';
+import { ComplianceResultPanel } from './components/compliance/ComplianceResultPanel';
+import { GroupedLayerPanel } from './components/compliance/GroupedLayerPanel';
+import {
+  hasComplianceAnalysisSignal,
+  projectComplianceReview,
+} from './components/compliance/projectComplianceReview';
+import type { WorkspaceMode } from './components/compliance/types';
 import { useAuth } from './auth/AuthProvider';
 import { ensureBackendHealth, loadProvinceCollection, resetBootstrapCache } from './lib/bootstrap';
 import { cn } from './lib/utils';
 import { drawerGlassStyle, glassLightStyle, glassStyle } from './lib/glass';
+import { COMPLIANCE_PANEL_GAP, COMPLIANCE_PANEL_WIDTH } from './lib/mapViewport';
+import { executeBrowserTool, getBrowserMapContext } from './gis/browserBridge';
+import type { UserVectorLayerState } from './gis/contracts';
 import { useMapViewerState } from './hooks/useMapViewerState';
 import { useAgentSession, resolveFollowUpContext } from './hooks/useAgentSession';
 import { useDocumentManager, isIndexedStatus, indexingStatusLabel } from './hooks/useDocumentManager';
@@ -76,6 +89,114 @@ export default function App() {
     selectedDocument: doc.selectedDocument,
     onDocumentsFound: handleDocumentsFound,
   });
+
+  // ==================== 2.5 双模式合规工作台状态 ====================
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('knowledge');
+  const [compliancePanelOpen, setCompliancePanelOpen] = useState(true);
+  const [userLayers, setUserLayers] = useState<UserVectorLayerState[]>([]);
+
+  const syncUserLayers = useCallback(() => {
+    const context = getBrowserMapContext();
+    setUserLayers(context?.user_layers ? [...context.user_layers] : []);
+  }, []);
+
+  useEffect(() => {
+    syncUserLayers();
+  }, [
+    syncUserLayers,
+    session.activeTurn,
+    session.messages,
+    session.isChatLoading,
+    workspaceMode,
+    map.viewMode,
+  ]);
+
+  const latestAssistantWithContext = useMemo(() => {
+    for (let i = session.messages.length - 1; i >= 0; i -= 1) {
+      const msg = session.messages[i];
+      if (
+        msg.role === 'assistant' &&
+        (msg.metadata?.agent_turn || (msg.metadata?.citations?.length ?? 0) > 0)
+      ) {
+        return msg;
+      }
+    }
+    return null;
+  }, [session.messages]);
+
+  const latestComplianceTurn =
+    session.activeTurn ?? latestAssistantWithContext?.metadata?.agent_turn ?? null;
+  const latestCitations = latestAssistantWithContext?.metadata?.citations ?? [];
+
+  const complianceModel = useMemo(
+    () =>
+      projectComplianceReview({
+        turn: latestComplianceTurn,
+        citations: latestCitations,
+        userLayers,
+        activeRegionName: map.activeRegion?.name,
+      }),
+    [latestComplianceTurn, latestCitations, userLayers, map.activeRegion?.name]
+  );
+
+  const hasComplianceSignal = useMemo(
+    () => hasComplianceAnalysisSignal(latestComplianceTurn, userLayers),
+    [latestComplianceTurn, userLayers]
+  );
+
+  const showComplianceWorkbench = workspaceMode === 'compliance' && map.viewMode === '2D';
+  const complianceExtraRightPadding =
+    showComplianceWorkbench && compliancePanelOpen
+      ? COMPLIANCE_PANEL_WIDTH + COMPLIANCE_PANEL_GAP
+      : 0;
+
+  const handleWorkspaceModeChange = useCallback(
+    (nextMode: WorkspaceMode) => {
+      setWorkspaceMode(nextMode);
+      if (nextMode === 'compliance') {
+        setCompliancePanelOpen(true);
+        if (map.viewMode === '3D') {
+          map.handleViewModeSwitch('2D');
+        }
+        syncUserLayers();
+      }
+    },
+    [map, syncUserLayers]
+  );
+
+  const handleToggleUserLayer = useCallback(async (layerRef: string, visible: boolean) => {
+    try {
+      const receipt = await executeBrowserTool('ui-compliance', `ui-vis-${Date.now()}-${layerRef}`, {
+        type: 'set_layer_visibility',
+        target: '2d',
+        payload: { layer_ref: layerRef, visible },
+      });
+      if (receipt.map_context?.user_layers) {
+        setUserLayers([...receipt.map_context.user_layers]);
+      }
+    } catch (error) {
+      console.warn('切换矢量图层可见性失败:', error);
+    }
+  }, []);
+
+  const handleFitUserLayer = useCallback(async (layerRef: string) => {
+    try {
+      await executeBrowserTool('ui-compliance', `ui-fit-${Date.now()}-${layerRef}`, {
+        type: 'fit_vector_layer',
+        target: '2d',
+        payload: { layer_ref: layerRef },
+      });
+    } catch (error) {
+      console.warn('缩放定位矢量图层失败:', error);
+    }
+  }, []);
+
+  const handleFillExamplePrompt = useCallback(
+    (prompt: string) => {
+      session.setChatInput(prompt);
+    },
+    [session]
+  );
 
   // ==================== 3. 引导开屏状态 ====================
   const [bootStatus, setBootStatus] = useState('正在检查服务健康状态');
@@ -266,6 +387,7 @@ export default function App() {
           visible={map.viewMode === '2D'}
           layoutMode={map.mapLayoutMode}
           viewportWidth={map.viewportWidth}
+          extraRightPadding={complianceExtraRightPadding}
           layers={map.layers}
           onReady={map.handleMapReady2D}
           onAgentLayerVisibilityChange={map.handleAgentLayerVisibilityChange}
@@ -317,6 +439,54 @@ export default function App() {
               <a className="text-xs font-medium h-full flex items-center px-4 transition-colors text-on-background/35 hover:text-on-background/70" href="#">系统管理</a>
             )}
           </nav>
+          {/* Workspace Dual-Mode Segmented Control */}
+          <div
+            role="tablist"
+            aria-label="工作台模式切换"
+            className="flex bg-on-background/5 p-0.5 rounded-lg border border-on-background/10"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={workspaceMode === 'knowledge'}
+              onClick={() => handleWorkspaceModeChange('knowledge')}
+              className={cn(
+                'flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition-all cursor-pointer',
+                workspaceMode === 'knowledge'
+                  ? theme === 'light'
+                    ? 'bg-white text-black shadow-sm'
+                    : 'bg-white/10 text-white shadow-sm'
+                  : 'text-on-background/45 hover:text-on-background/75'
+              )}
+            >
+              <BookOpen className="w-3 h-3" />
+              文档检索
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={workspaceMode === 'compliance'}
+              onClick={() => handleWorkspaceModeChange('compliance')}
+              className={cn(
+                'relative flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition-all cursor-pointer',
+                workspaceMode === 'compliance'
+                  ? theme === 'light'
+                    ? 'bg-white text-black shadow-sm'
+                    : 'bg-white/10 text-white shadow-sm'
+                  : 'text-on-background/45 hover:text-on-background/75'
+              )}
+            >
+              <ShieldCheck className="w-3 h-3" />
+              合规审查
+              {workspaceMode === 'knowledge' && hasComplianceSignal && (
+                <span
+                  aria-label="已有合规审查结果"
+                  className="w-1.5 h-1.5 rounded-full bg-primary-container animate-pulse-soft"
+                  style={{ boxShadow: '0 0 6px rgba(240,112,64,0.75)' }}
+                />
+              )}
+            </button>
+          </div>
         </div>
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full" style={{ background: 'rgba(16,185,129,0.08)', border: '0.5px solid rgba(16,185,129,0.2)' }}>
@@ -365,10 +535,10 @@ export default function App() {
 
       {/* Floating Overlay Controls / Content */}
       <main className="absolute inset-0 pointer-events-none z-10">
-        {/* Layer Controls - Bottom Left */}
+        {/* Bottom-Left Control Stack: Reset View + Layer Controls / Grouped Layer Panel */}
         <motion.div
           className={cn(
-            "absolute bottom-16 left-6 z-10",
+            "absolute bottom-16 left-6 z-10 flex flex-col items-start gap-3",
             uiInteractive ? 'pointer-events-auto' : 'pointer-events-none'
           )}
           initial={false}
@@ -379,30 +549,53 @@ export default function App() {
           }}
           transition={getLayerTransition(reduceMotion ? 0.05 : 0.42)}
         >
-          <div className="glass-light p-4 rounded-xl flex flex-col gap-3.5" style={{ ...glassLightStyle, minWidth: '168px', border: '0.5px solid var(--color-outline)', boxShadow: '0 8px 32px rgba(0,0,0,0.1)' }}>
-            <div className="flex items-center gap-1.5 mb-0.5">
-              <Layers className="w-3 h-3" style={{ color: 'rgba(240,112,64,0.7)' }} />
-              <span className="text-[11.5px] font-semibold uppercase tracking-[0.15em]" style={{ color: 'rgba(240,112,64,0.65)' }}>图层控制</span>
-            </div>
-            {[
-              { id: 'admin', label: '行政区划' },
-              { id: 'wms', label: '卫星底图' }
-            ].map((layer) => {
-              const isOn = map.layers[layer.id as keyof typeof map.layers];
-              return (
-                <div key={layer.id} className="flex items-center justify-between gap-4">
-                  <span className={cn("text-[13.5px] font-medium transition-colors", isOn ? "text-on-background/80" : "text-on-background/35")}>{layer.label}</span>
-                  <div className={`toggle-track ${isOn ? 'on' : 'off'}`} onClick={() => map.toggleLayer(layer.id as keyof typeof map.layers)}>
-                    <motion.div
-                      className={`toggle-thumb ${isOn ? 'on' : 'off'}`}
-                      animate={{ x: isOn ? 17 : 3 }}
-                      transition={{ type: 'spring', stiffness: 500, damping: 30 }}
-                    />
+          <motion.button
+            whileHover={{ scale: 1.03 }}
+            whileTap={{ scale: 0.97 }}
+            onClick={map.resetView}
+            className="glass-light flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-medium transition-all cursor-pointer"
+            style={{ ...glassLightStyle, border: '0.5px solid var(--color-outline-glow)', color: 'var(--color-primary-container)', boxShadow: '0 8px 32px rgba(0,0,0,0.1)' }}
+            onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = 'rgba(240,112,64,0.12)'; }}
+            onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = ''; }}
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            复位视角
+          </motion.button>
+
+          {showComplianceWorkbench ? (
+            <GroupedLayerPanel
+              baseLayers={map.layers}
+              userLayers={userLayers}
+              onToggleBaseLayer={map.toggleLayer}
+              onToggleUserLayer={handleToggleUserLayer}
+              onFitUserLayer={handleFitUserLayer}
+            />
+          ) : (
+            <div className="glass-light p-4 rounded-xl flex flex-col gap-3.5" style={{ ...glassLightStyle, minWidth: '168px', border: '0.5px solid var(--color-outline)', boxShadow: '0 8px 32px rgba(0,0,0,0.1)' }}>
+              <div className="flex items-center gap-1.5 mb-0.5">
+                <Layers className="w-3 h-3" style={{ color: 'rgba(240,112,64,0.7)' }} />
+                <span className="text-[11.5px] font-semibold uppercase tracking-[0.15em]" style={{ color: 'rgba(240,112,64,0.65)' }}>图层控制</span>
+              </div>
+              {[
+                { id: 'admin', label: '行政区划' },
+                { id: 'wms', label: '卫星底图' }
+              ].map((layer) => {
+                const isOn = map.layers[layer.id as keyof typeof map.layers];
+                return (
+                  <div key={layer.id} className="flex items-center justify-between gap-4">
+                    <span className={cn("text-[13.5px] font-medium transition-colors", isOn ? "text-on-background/80" : "text-on-background/35")}>{layer.label}</span>
+                    <div className={`toggle-track ${isOn ? 'on' : 'off'}`} onClick={() => map.toggleLayer(layer.id as keyof typeof map.layers)}>
+                      <motion.div
+                        className={`toggle-thumb ${isOn ? 'on' : 'off'}`}
+                        animate={{ x: isOn ? 17 : 3 }}
+                        transition={{ type: 'spring', stiffness: 500, damping: 30 }}
+                      />
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </motion.div>
 
         {/* Info Badge - Top Left (below header) */}
@@ -472,6 +665,64 @@ export default function App() {
             })}
           </div>
         </motion.div>
+
+        {/* Compliance Result Panel - Collapsible Beside Chat (2D Compliance Mode Only) */}
+        <AnimatePresence>
+          {showComplianceWorkbench && compliancePanelOpen && (
+            <motion.div
+              key="compliance-result-panel"
+              className={cn(
+                "absolute top-[80px] bottom-6 z-20",
+                uiInteractive ? 'pointer-events-auto' : 'pointer-events-none'
+              )}
+              style={{
+                right: `${map.chatPanelWidth + 24 + COMPLIANCE_PANEL_GAP}px`,
+                width: `${COMPLIANCE_PANEL_WIDTH}px`,
+              }}
+              initial={{ opacity: 0, x: reduceMotion ? 6 : 24, scale: 0.98 }}
+              animate={{ opacity: uiVisible ? 1 : 0, x: 0, scale: 1 }}
+              exit={{ opacity: 0, x: reduceMotion ? 6 : 20, scale: 0.98 }}
+              transition={getLayerTransition(0)}
+            >
+              <ComplianceResultPanel
+                model={complianceModel}
+                onClose={() => setCompliancePanelOpen(false)}
+                onCitationClick={doc.handleCitationClick}
+                onToggleLayerVisibility={handleToggleUserLayer}
+                onFitLayer={handleFitUserLayer}
+                onFillExamplePrompt={handleFillExamplePrompt}
+              />
+            </motion.div>
+          )}
+          {showComplianceWorkbench && !compliancePanelOpen && (
+            <motion.div
+              key="compliance-result-expand-pill"
+              className={cn(
+                "absolute top-[80px] z-20",
+                uiInteractive ? 'pointer-events-auto' : 'pointer-events-none'
+              )}
+              style={{ right: `${map.chatPanelWidth + 24 + 12}px` }}
+              initial={{ opacity: 0, x: 10 }}
+              animate={{ opacity: uiVisible ? 1 : 0, x: 0 }}
+              exit={{ opacity: 0, x: 10 }}
+              transition={{ duration: 0.2 }}
+            >
+              <button
+                type="button"
+                onClick={() => setCompliancePanelOpen(true)}
+                className="glass-light flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold text-on-background/85 hover:text-primary-container transition-all cursor-pointer"
+                style={{
+                  ...glassLightStyle,
+                  border: '0.5px solid var(--color-outline-glow)',
+                  boxShadow: '0 8px 24px rgba(0,0,0,0.12)',
+                }}
+              >
+                <PanelRightOpen className="w-3.5 h-3.5 text-primary-container" />
+                合规结果
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* AI Chat Panel - Floating Right */}
         <motion.div
@@ -570,34 +821,6 @@ export default function App() {
           <span className="opacity-40">|</span>
           <span>ELE 500m</span>
           <span className="text-primary-container/40">WGS84</span>
-        </motion.div>
-
-        {/* Reset View */}
-        <motion.div
-          className={cn(
-            "absolute bottom-[200px] left-6 z-10",
-            uiInteractive ? 'pointer-events-auto' : 'pointer-events-none'
-          )}
-          initial={false}
-          animate={{
-            opacity: uiVisible ? 1 : 0,
-            x: uiVisible ? 0 : reduceMotion ? -6 : -24,
-            y: uiVisible ? 0 : reduceMotion ? 4 : 10,
-          }}
-          transition={getLayerTransition(reduceMotion ? 0.06 : 0.5)}
-        >
-          <motion.button
-            whileHover={{ scale: 1.03 }}
-            whileTap={{ scale: 0.97 }}
-            onClick={map.resetView}
-            className="glass-light flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-medium transition-all cursor-pointer"
-            style={{ ...glassLightStyle, border: '0.5px solid var(--color-outline-glow)', color: 'var(--color-primary-container)', boxShadow: '0 8px 32px rgba(0,0,0,0.1)' }}
-            onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = 'rgba(240,112,64,0.12)'; }}
-            onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = ''; }}
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            复位视角
-          </motion.button>
         </motion.div>
       </main>
 

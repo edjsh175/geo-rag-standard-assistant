@@ -30,6 +30,7 @@ interface OpenLayersMapProps {
   theme?: 'light' | 'dark';
   layoutMode?: MapLayoutMode;
   viewportWidth?: number;
+  extraRightPadding?: number;
   layers: {
     admin: boolean;
     wms: boolean;
@@ -71,6 +72,7 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
   theme = 'dark',
   layoutMode = 'standard',
   viewportWidth = typeof window === 'undefined' ? 1920 : window.innerWidth,
+  extraRightPadding = 0,
   layers,
   onReady,
   onAgentLayerVisibilityChange,
@@ -85,6 +87,7 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
   const onReadyRef = useRef(onReady);
   const layoutModeRef = useRef<MapLayoutMode>(layoutMode);
   const viewportWidthRef = useRef(viewportWidth);
+  const extraRightPaddingRef = useRef(extraRightPadding);
 
   // 交互状态
   const hoveredFeatureRef = useRef<Feature | null>(null);
@@ -103,7 +106,8 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
   useEffect(() => {
     layoutModeRef.current = layoutMode;
     viewportWidthRef.current = viewportWidth;
-  }, [layoutMode, viewportWidth]);
+    extraRightPaddingRef.current = extraRightPadding;
+  }, [layoutMode, viewportWidth, extraRightPadding]);
 
   const notifyReady = useCallback(() => {
     if (!readyNotifiedRef.current) {
@@ -114,7 +118,7 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
 
   const getFitPadding = useCallback((map: Map) => {
     const [mapWidth = viewportWidthRef.current] = map.getSize() ?? [];
-    return getMapFitPadding(layoutModeRef.current, mapWidth);
+    return getMapFitPadding(layoutModeRef.current, mapWidth, extraRightPaddingRef.current);
   }, []);
 
   const flyToExtent = useCallback((extent: [number, number, number, number], maxZoom = 9) => {

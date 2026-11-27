@@ -1,0 +1,217 @@
+import React from 'react';
+import { motion } from 'motion/react';
+import { Layers, Crosshair } from 'lucide-react';
+import { cn } from '../../lib/utils';
+import { glassLightStyle } from '../../lib/glass';
+import type { UserVectorLayerState } from '../../gis/contracts';
+import {
+  classifyComplianceLayerRole,
+  COMPLIANCE_LAYER_STYLES,
+  COMPLIANCE_ROLE_META,
+} from '../../gis/complianceLayerPresets';
+
+export interface GroupedLayerPanelProps {
+  baseLayers: {
+    admin: boolean;
+    wms: boolean;
+  };
+  userLayers: UserVectorLayerState[];
+  onToggleBaseLayer: (layer: 'admin' | 'wms') => void;
+  onToggleUserLayer: (layerRef: string, visible: boolean) => void | Promise<void>;
+  onFitUserLayer?: (layerRef: string) => void | Promise<void>;
+  className?: string;
+}
+
+const LayerToggleSwitch: React.FC<{
+  checked: boolean;
+  label: string;
+  onClick: () => void;
+}> = ({ checked, label, onClick }) => (
+  <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    aria-label={label}
+    onClick={onClick}
+    className={`toggle-track shrink-0 ${checked ? 'on' : 'off'}`}
+  >
+    <motion.div
+      className={`toggle-thumb ${checked ? 'on' : 'off'}`}
+      animate={{ x: checked ? 17 : 3 }}
+      transition={{ type: 'spring', stiffness: 500, damping: 30 }}
+    />
+  </button>
+);
+
+export const GroupedLayerPanel: React.FC<GroupedLayerPanelProps> = ({
+  baseLayers,
+  userLayers,
+  onToggleBaseLayer,
+  onToggleUserLayer,
+  onFitUserLayer,
+  className,
+}) => {
+  const baselineVectorLayers: UserVectorLayerState[] = [];
+  const siteLayers: UserVectorLayerState[] = [];
+  const resultLayers: UserVectorLayerState[] = [];
+
+  for (const layer of userLayers) {
+    const role = classifyComplianceLayerRole(layer.name);
+    const group = COMPLIANCE_ROLE_META[role].group;
+    if (group === 'site') {
+      siteLayers.push(layer);
+    } else if (group === 'result') {
+      resultLayers.push(layer);
+    } else {
+      baselineVectorLayers.push(layer);
+    }
+  }
+
+  const renderUserLayerRow = (layer: UserVectorLayerState) => {
+    const role = classifyComplianceLayerRole(layer.name);
+    const accentHex = layer.style?.stroke?.color || COMPLIANCE_LAYER_STYLES[role].stroke.color;
+    return (
+      <div
+        key={layer.layer_ref}
+        className="flex items-center justify-between gap-2.5 py-0.5"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <span
+            className="w-2 h-2 rounded-full shrink-0"
+            style={{ backgroundColor: accentHex }}
+          />
+          <span
+            className={cn(
+              'text-[12.5px] font-medium truncate transition-colors',
+              layer.visible ? 'text-on-background/85' : 'text-on-background/35'
+            )}
+            title={layer.name}
+          >
+            {layer.name}
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onFitUserLayer && (
+            <button
+              type="button"
+              aria-label={`缩放定位 ${layer.name}`}
+              title="缩放定位"
+              onClick={() => void onFitUserLayer(layer.layer_ref)}
+              className="w-5 h-5 rounded flex items-center justify-center bg-on-background/5 hover:bg-primary-container/15 text-on-background/50 hover:text-primary-container transition-colors cursor-pointer"
+            >
+              <Crosshair className="w-3 h-3" />
+            </button>
+          )}
+          <LayerToggleSwitch
+            checked={layer.visible}
+            label={`切换图层 ${layer.name}`}
+            onClick={() => void onToggleUserLayer(layer.layer_ref, !layer.visible)}
+          />
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div
+      aria-label="业务分组图层控制"
+      className={cn(
+        'glass-light p-4 rounded-xl flex flex-col gap-3 max-h-[340px] overflow-y-auto no-scrollbar',
+        className
+      )}
+      style={{
+        ...glassLightStyle,
+        width: '256px',
+        border: '0.5px solid var(--color-outline)',
+        boxShadow: '0 8px 32px rgba(0,0,0,0.1)',
+      }}
+    >
+      {/* Header */}
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-1.5">
+          <Layers className="w-3.5 h-3.5" style={{ color: 'rgba(240,112,64,0.75)' }} />
+          <span
+            className="text-[11.5px] font-semibold uppercase tracking-[0.14em]"
+            style={{ color: 'rgba(240,112,64,0.72)' }}
+          >
+            合规图层控制
+          </span>
+        </div>
+        <span className="text-[10px] font-mono text-on-background/40">
+          {2 + userLayers.length} 层
+        </span>
+      </div>
+
+      {/* Group 1: 管控底图要素层 */}
+      <div className="space-y-2" data-layer-group="baseline">
+        <div className="text-[10.5px] font-semibold tracking-wider text-on-background/45">
+          ① 管控底图要素层
+        </div>
+        <div className="space-y-2 pl-1">
+          {[
+            { id: 'admin' as const, label: '行政区划', accent: '#f07040' },
+            { id: 'wms' as const, label: '卫星底图', accent: '#06b6d4' },
+          ].map((item) => {
+            const isOn = baseLayers[item.id];
+            return (
+              <div key={item.id} className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: item.accent }}
+                  />
+                  <span
+                    className={cn(
+                      'text-[12.5px] font-medium transition-colors',
+                      isOn ? 'text-on-background/85' : 'text-on-background/35'
+                    )}
+                  >
+                    {item.label}
+                  </span>
+                </div>
+                <LayerToggleSwitch
+                  checked={isOn}
+                  label={`切换图层 ${item.label}`}
+                  onClick={() => onToggleBaseLayer(item.id)}
+                />
+              </div>
+            );
+          })}
+          {baselineVectorLayers.map(renderUserLayerRow)}
+        </div>
+      </div>
+
+      <div className="h-[0.5px] bg-outline" />
+
+      {/* Group 2: 待审拟建地块层 */}
+      <div className="space-y-1.5" data-layer-group="site">
+        <div className="text-[10.5px] font-semibold tracking-wider text-on-background/45">
+          ② 待审拟建地块层
+        </div>
+        <div className="space-y-1.5 pl-1">
+          {siteLayers.length > 0 ? (
+            siteLayers.map(renderUserLayerRow)
+          ) : (
+            <p className="text-[11px] text-on-background/35">暂未导入待审地块</p>
+          )}
+        </div>
+      </div>
+
+      <div className="h-[0.5px] bg-outline" />
+
+      {/* Group 3: 合规审查结果层 */}
+      <div className="space-y-1.5" data-layer-group="result">
+        <div className="text-[10.5px] font-semibold tracking-wider text-on-background/45">
+          ③ 合规审查结果层
+        </div>
+        <div className="space-y-1.5 pl-1">
+          {resultLayers.length > 0 ? (
+            resultLayers.map(renderUserLayerRow)
+          ) : (
+            <p className="text-[11px] text-on-background/35">待生成管控带 / 压占 / 净用地</p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -163,14 +163,27 @@ class SpatialOverlayInput(BaseModel):
 
 
 class CreateBufferInput(BaseModel):
-    center: tuple[float, float]
+    center: tuple[float, float] | None = None
+    geometry: dict[str, Any] | None = None
     distance_m: float = Field(..., gt=0)
+    source_evidence_id: str | None = Field(
+        None,
+        min_length=1,
+        description="可选/合规场景必填：驱动该缓冲距离的规范条文 evidence_id",
+    )
 
     @model_validator(mode="after")
-    def validate_center(self):
-        lon, lat = self.center
-        if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
-            raise ValueError("center coordinates out of bounds")
+    def validate_buffer_target(self):
+        if (self.center is None) == (self.geometry is None):
+            raise ValueError("create_buffer requires exactly one of center or geometry")
+        if self.center is not None:
+            lon, lat = self.center
+            if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
+                raise ValueError("center coordinates out of bounds")
+        if self.geometry is not None:
+            from app.services.spatial_service import validate_geojson_geometry
+
+            validate_geojson_geometry(self.geometry)
         return self
 
 
@@ -403,7 +416,15 @@ def _spatial_data_tool_specs() -> tuple[ToolSpec, ...]:
         ),
         ToolSpec(
             name="query_geospatial_data",
-            description="Execute a validated GeoQueryPlan without SQL text. Current catalog: spatial_regions; selectable columns: id, adcode, region_name, geometry, created_at; filterable columns exclude geometry.",
+            description=(
+                "Execute a validated GeoQueryPlan without SQL text. Current catalog: "
+                "spatial_regions (selectable: id, adcode, region_name, geometry, created_at; "
+                "filterable: id, adcode, region_name, created_at); "
+                "spatial_control_features (selectable: id, feature_code, adcode, category, name, "
+                "road_class, source_dataset, geometry, created_at; "
+                "filterable: id, feature_code, adcode, category, name, road_class, source_dataset, created_at). "
+                "Filterable columns exclude geometry."
+            ),
             input_model=GeoQueryPlan,
             use_when="需要按属性、空间关系、距离或最近邻查询受控空间数据时调用。",
             result_semantics="返回受限行集并写入 Evidence Ledger；若结果含 geometry，同时返回可渲染 GeoJSON。",
@@ -443,10 +464,13 @@ def _spatial_compliance_tool_specs() -> tuple[ToolSpec, ...]:
         ),
         ToolSpec(
             name="create_buffer",
-            description="Ask PostGIS to create a meter-based buffer around a WGS84 coordinate.",
+            description=(
+                "Ask PostGIS to create a meter-based geodesic buffer around a WGS84 center coordinate "
+                "or GeoJSON geometry (Point/LineString/Polygon), optionally bound to a norm source_evidence_id."
+            ),
             input_model=CreateBufferInput,
-            use_when="需要围绕明确经纬度按米生成缓冲区时调用。",
-            result_semantics="返回 PostGIS 生成的 GeoJSON Polygon，并写入 Evidence Ledger。",
+            use_when="需要围绕明确经纬度或线/面 GeoJSON 几何按米生成安全退距/管控缓冲区时调用；合规场景应传入驱动距离的 source_evidence_id。",
+            result_semantics="返回 PostGIS 生成的 GeoJSON 缓冲区、面积与外包框（含参数溯源信息），并写入 Evidence Ledger。",
             provider="postgis",
             domain=CapabilityDomain.SPATIAL_COMPLIANCE,
         ),

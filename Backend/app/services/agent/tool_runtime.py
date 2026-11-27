@@ -428,11 +428,55 @@ class ToolRuntime:
                     operation=str(call.arguments["operation"]),
                 )
             else:
-                geometry = await self.spatial_service.create_buffer(
-                    center=list(call.arguments["center"]),
-                    distance=float(call.arguments["distance_m"]),
-                )
-                result = {"operation": "buffer", "geometry": geometry}
+                source_evidence_id = call.arguments.get("source_evidence_id")
+                source_item = None
+                if source_evidence_id is not None:
+                    source_item = self.evidence_ledger.get(str(source_evidence_id))
+                    if source_item is None:
+                        return ToolObservation(
+                            tool_call_id=call.tool_call_id,
+                            tool_name=call.name,
+                            status="failed",
+                            payload={
+                                "error": (
+                                    f"source_evidence_id '{source_evidence_id}' "
+                                    "does not exist in the current evidence ledger"
+                                ),
+                                "error_code": "INVALID_SOURCE_EVIDENCE_ID",
+                            },
+                        )
+
+                distance_m = float(call.arguments["distance_m"])
+                if call.arguments.get("geometry") is not None:
+                    buffer_output = await self.spatial_service.create_buffer(
+                        geometry=call.arguments["geometry"],
+                        distance_m=distance_m,
+                    )
+                else:
+                    buffer_output = await self.spatial_service.create_buffer(
+                        center=list(call.arguments["center"]),
+                        distance=distance_m,
+                    )
+
+                if (
+                    isinstance(buffer_output, Mapping)
+                    and "geometry" in buffer_output
+                    and "type" not in buffer_output
+                ):
+                    result = dict(buffer_output)
+                    result.setdefault("operation", "buffer")
+                    result.setdefault("distance_m", distance_m)
+                else:
+                    result = {
+                        "operation": "buffer",
+                        "geometry": buffer_output,
+                        "distance_m": distance_m,
+                    }
+
+                if source_item is not None:
+                    result["source_evidence_id"] = source_item.evidence_id
+                    if source_item.citation_id:
+                        result["source_citation_id"] = source_item.citation_id
         except Exception as exc:
             return ToolObservation(
                 tool_call_id=call.tool_call_id,

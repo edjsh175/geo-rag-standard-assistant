@@ -13,7 +13,7 @@ class GeoQueryValidator:
             if selected not in (["count"], []):
                 raise ValueError("GeoSQL V1 aggregate supports count only")
         else:
-            selected = selected or ["id", "adcode", "region_name"]
+            selected = selected or list(schema.default_select_columns)
             unknown_selected = set(selected) - schema.selectable_columns
             if unknown_selected:
                 raise ValueError(f"GeoSQL columns are not allowlisted: {sorted(unknown_selected)}")

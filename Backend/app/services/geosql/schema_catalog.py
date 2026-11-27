@@ -9,6 +9,7 @@ class GeoTableSchema:
     selectable_columns: frozenset[str]
     filterable_columns: frozenset[str]
     geometry_column: str | None = None
+    default_select_columns: tuple[str, ...] = ("id", "adcode", "region_name")
 
 
 DEFAULT_GEOSQL_CATALOG: dict[str, GeoTableSchema] = {
@@ -17,6 +18,45 @@ DEFAULT_GEOSQL_CATALOG: dict[str, GeoTableSchema] = {
         selectable_columns=frozenset({"id", "adcode", "region_name", "geometry", "created_at"}),
         filterable_columns=frozenset({"id", "adcode", "region_name", "created_at"}),
         geometry_column="geometry",
+        default_select_columns=("id", "adcode", "region_name"),
+    ),
+    "spatial_control_features": GeoTableSchema(
+        name="spatial_control_features",
+        selectable_columns=frozenset(
+            {
+                "id",
+                "feature_code",
+                "adcode",
+                "category",
+                "name",
+                "road_class",
+                "source_dataset",
+                "geometry",
+                "created_at",
+            }
+        ),
+        filterable_columns=frozenset(
+            {
+                "id",
+                "feature_code",
+                "adcode",
+                "category",
+                "name",
+                "road_class",
+                "source_dataset",
+                "created_at",
+            }
+        ),
+        geometry_column="geometry",
+        default_select_columns=(
+            "id",
+            "feature_code",
+            "adcode",
+            "category",
+            "name",
+            "road_class",
+            "source_dataset",
+        ),
     ),
 }
 
