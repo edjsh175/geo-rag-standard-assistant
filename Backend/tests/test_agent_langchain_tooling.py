@@ -111,3 +111,31 @@ def test_geosql_langchain_schema_exposes_plan_not_sql_text() -> None:
     assert "operation" in schema["properties"]
     assert "target_table" in schema["properties"]
     assert "sql" not in schema["properties"]
+
+
+def test_tool_schemas_module_builds_openai_schemas_without_langchain_dependency() -> None:
+    import ast
+    from pathlib import Path
+
+    from app.services.agent import tool_schemas
+
+    source = Path(tool_schemas.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imports = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imports.append(node.module)
+    assert not any(mod.startswith("langchain") for mod in imports)
+
+    registry = build_default_tool_registry()
+    schemas = tool_schemas.build_openai_tool_schemas(
+        registry,
+        frozenset({"retrieve_kb", "set_vector_style"}),
+    )
+    by_name = {item["function"]["name"]: item for item in schemas}
+    assert set(by_name) == {"retrieve_kb", "set_vector_style"}
+    style_params = by_name["set_vector_style"]["function"]["parameters"]
+    assert "$defs" not in style_params
+    assert "stroke" in style_params["properties"]["style"]["properties"]

@@ -167,26 +167,27 @@ async def test_supported_finding_must_preserve_answer_unit_citation_binding() ->
     )
     reviewer = GroundingReviewer(model_client=client)
 
-    with pytest.raises(ValueError, match="invalid structured output"):
-        await reviewer.review(
-            question="要求？",
-            answer=GeneratedAnswer(
-                kind="knowledge_answer",
-                answer="应按本标准执行",
-                citations=("E1",),
-                units=(
-                    AnswerUnit(
-                        unit_id="u1",
-                        text="应按本标准执行",
-                        citations=("E1",),
-                    ),
+    result = await reviewer.review(
+        question="要求？",
+        answer=GeneratedAnswer(
+            kind="knowledge_answer",
+            answer="应按本标准执行",
+            citations=("E1",),
+            units=(
+                AnswerUnit(
+                    unit_id="u1",
+                    text="应按本标准执行",
+                    citations=("E1",),
                 ),
             ),
-            snapshot=snapshot,
-            stage_policy=LLMStagePolicy(False, False),
-        )
+        ),
+        snapshot=snapshot,
+        stage_policy=LLMStagePolicy(False, False),
+    )
 
-    assert len(client.calls) == 2
+    assert result.verdict == "needs_repair"
+    assert result.findings[0].status == "UNSUPPORTED"
+    assert len(client.calls) == 1
 
 
 @pytest.mark.asyncio
@@ -210,23 +211,55 @@ async def test_business_claim_cannot_be_supported_only_by_execution_receipt() ->
     )
     reviewer = GroundingReviewer(model_client=client)
 
-    with pytest.raises(ValueError, match="invalid structured output"):
-        await reviewer.review(
-            question="该业务事实成立吗？",
-            answer=GeneratedAnswer(
-                kind="knowledge_answer",
-                answer="该业务事实成立",
-                citations=("E1",),
-                units=(
-                    AnswerUnit(
-                        unit_id="u1",
-                        text="该业务事实成立",
-                        citations=("E1",),
-                    ),
+    result = await reviewer.review(
+        question="该业务事实成立吗？",
+        answer=GeneratedAnswer(
+            kind="knowledge_answer",
+            answer="该业务事实成立",
+            citations=("E1",),
+            units=(
+                AnswerUnit(
+                    unit_id="u1",
+                    text="该业务事实成立",
+                    citations=("E1",),
                 ),
             ),
-            snapshot=snapshot,
-            stage_policy=LLMStagePolicy(False, False),
-        )
+        ),
+        snapshot=snapshot,
+        stage_policy=LLMStagePolicy(False, False),
+    )
 
-    assert len(client.calls) == 2
+    assert result.verdict == "needs_repair"
+    assert result.findings[0].status == "UNSUPPORTED"
+    assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_reviewer_system_prompt_embeds_output_json_schema() -> None:
+    snapshot = make_snapshot()
+    client = FakeModelClient(
+        ModelResponse(
+            content=(
+                '{"verdict":"SUPPORTED","findings":['
+                '{"unit_id":"u-schema-1","status":"SUPPORTED","citations":["E1"]}'
+                ']}'
+            )
+        )
+    )
+    reviewer = GroundingReviewer(model_client=client)
+    res = await reviewer.review(
+        question="合规结论是什么？",
+        answer=GeneratedAnswer(
+            kind="knowledge_answer",
+            answer="符合规范",
+            citations=("E1",),
+            units=(AnswerUnit(unit_id="u-schema-1", text="符合规范", citations=("E1",)),),
+        ),
+        snapshot=snapshot,
+        stage_policy=LLMStagePolicy(False, False),
+    )
+    assert res.verdict == "SUPPORTED"
+    sys_prompt = client.calls[0].messages[0]["content"]
+    assert "Output JSON Schema" in sys_prompt
+    assert "u-schema-1" in sys_prompt
+    assert "SUPPORTED" in sys_prompt

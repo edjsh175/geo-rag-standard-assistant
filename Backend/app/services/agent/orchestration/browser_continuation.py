@@ -73,6 +73,9 @@ class BrowserContinuationHandler:
                 raise ValueError("invalid or expired browser continuation token")
             pending = claimed_pending
 
+        if pending.geometry_state and hasattr(session, "geometry_store"):
+            session.geometry_store.load_state(pending.geometry_state)
+
         request_context = dict(pending.request_context)
         request_context["browser_observations"] = {
             "map_context": receipt.get("map_context") or {}
@@ -98,6 +101,7 @@ class BrowserContinuationHandler:
                 status=f"browser_{receipt_status}",
                 payload={**receipt_payload, "evidence_id": receipt_evidence.evidence_id},
                 is_terminal=False,
+                arguments=dict(getattr(pending, "arguments", {}) or {}),
             )
         )
         session.pending_browser_execution = None

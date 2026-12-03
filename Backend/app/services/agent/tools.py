@@ -177,6 +177,12 @@ class CreateBufferInput(BaseModel):
         min_length=1,
         description="可选/合规场景必填：驱动该缓冲距离的规范条文 evidence_id",
     )
+    constraint_subject: str | None = Field(
+        None,
+        min_length=1,
+        max_length=100,
+        description="可选：受管控要素主体或等级（如 expressway/高速公路、national/国道、provincial/省道、river/河道等），用于子句级参数一致性校验",
+    )
 
     @model_validator(mode="after")
     def validate_buffer_target(self):
@@ -202,7 +208,7 @@ class CreateBufferInput(BaseModel):
         return self
 
 
-class RenderGeoJsonLayerInput(BaseModel):
+class RenderGeoJsonLayerSpec(BaseModel):
     geojson: dict[str, Any] | None = None
     geometry_ref: str | None = Field(None, min_length=1)
     name: str = Field("Spatial result", min_length=1, max_length=200)
@@ -210,6 +216,33 @@ class RenderGeoJsonLayerInput(BaseModel):
 
     @model_validator(mode="after")
     def validate_geojson(self):
+        if (self.geojson is None) == (self.geometry_ref is None):
+            raise ValueError("render_geojson_layer layer item requires exactly one of geojson or geometry_ref")
+        if self.geojson is not None:
+            from app.services.spatial_service import validate_geojson_geometry
+
+            validate_geojson_geometry(self.geojson)
+        return self
+
+
+class RenderGeoJsonLayerInput(BaseModel):
+    geojson: dict[str, Any] | None = None
+    geometry_ref: str | None = Field(None, min_length=1)
+    name: str = Field("Spatial result", min_length=1, max_length=200)
+    style: VectorStylePatch | None = None
+    layers: list[RenderGeoJsonLayerSpec] | None = Field(
+        None,
+        min_length=1,
+        max_length=10,
+        description="可选：单次浏览器交互批量渲染多个 GeoJSON 图层（如合规审查的缓冲区、压占冲突区、可用净用地图层），与单图层字段互斥。",
+    )
+
+    @model_validator(mode="after")
+    def validate_geojson(self):
+        if self.layers is not None:
+            if self.geojson is not None or self.geometry_ref is not None:
+                raise ValueError("render_geojson_layer cannot combine layers with geojson or geometry_ref")
+            return self
         if (self.geojson is None) == (self.geometry_ref is None):
             raise ValueError("render_geojson_layer requires exactly one of geojson or geometry_ref")
         if self.geojson is not None:
@@ -486,10 +519,19 @@ def _spatial_compliance_tool_specs() -> tuple[ToolSpec, ...]:
             name="create_buffer",
             description=(
                 "Ask PostGIS to create a meter-based geodesic buffer around a WGS84 center coordinate "
-                "or GeoJSON geometry (Point/LineString/Polygon), optionally bound to a norm source_evidence_id."
+                "or linear/point GeoJSON geometry (Point/LineString via geometry_ref or same-category "
+                "geometry_refs=[...]), optionally bound to a norm source_evidence_id. For Polygon "
+                "prohibition zones (e.g. ecological_redline), use spatial_overlay directly instead."
             ),
             input_model=CreateBufferInput,
-            use_when="需要围绕明确经纬度或线/面 GeoJSON 几何按米生成安全退距/管控缓冲区时调用；合规场景应传入驱动距离的 source_evidence_id。",
+            use_when=(
+                "需要围绕明确经纬度或线/点（highway/river/railway/pipeline 等）GeoJSON 几何按米生成安全退距/管控缓冲区时调用；"
+                "合规场景应传入驱动距离的 source_evidence_id，同类别多条线要素可用 geometry_refs=[...] 合并。"
+            ),
+            avoid_when=(
+                "面状禁建/保护区（如 ecological_redline 等 Polygon 要素）无需额外外扩退距时禁止调用 create_buffer，"
+                "应直接使用 spatial_overlay(intersection/difference) 计算压占与净用地。"
+            ),
             result_semantics="返回 PostGIS 生成的 GeoJSON 缓冲区、面积与外包框（含参数溯源信息），并写入 Evidence Ledger。",
             provider="postgis",
             domain=CapabilityDomain.SPATIAL_COMPLIANCE,
@@ -523,10 +565,18 @@ def _webgis_visualization_tool_specs() -> tuple[ToolSpec, ...]:
         ),
         ToolSpec(
             name="render_geojson_layer",
-            description="Request the active browser GIS runtime to render a validated GeoJSON geometry as a user vector layer.",
+            description=(
+                "Request the active browser GIS runtime to render one or more validated GeoJSON geometries "
+                "as user vector layers. When rendering multiple compliance layers (e.g., buffer zone, "
+                "conflict zone, net usable area), prefer passing layers=[...] in one single call so the "
+                "browser renders them all in one interaction."
+            ),
             input_model=RenderGeoJsonLayerInput,
-            use_when="PostGIS 或 GeoSQL 已产生需要显示在地图上的 GeoJSON 几何结果时调用。",
-            result_semantics="浏览器创建用户矢量图层并返回稳定 layer_ref 与更新后的 map_context receipt。",
+            use_when=(
+                "PostGIS 或 GeoSQL 已产生需要显示在地图上的 GeoJSON 几何结果时调用；"
+                "当需要渲染多个合规图层（如管控缓冲区、压占冲突区、可用净用地）时，优先在单次调用中传入 layers=[...] 批量渲染。"
+            ),
+            result_semantics="浏览器创建用户矢量图层并返回稳定 layer_ref（批量渲染时返回 layers 与 layer_refs）及更新后的 map_context receipt。",
             side_effect=True,
             provider="browser",
             domain=CapabilityDomain.WEBGIS_VISUALIZATION,

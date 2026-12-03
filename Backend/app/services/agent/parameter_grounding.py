@@ -2,7 +2,9 @@
 
 Extracts distance constraints (meters / kilometers, single values and ranges)
 from regulatory evidence text and verifies that a tool's `distance_m` parameter
-matches a constraint actually present in the cited evidence.
+matches a constraint actually present in the cited evidence — optionally scoped
+to the clause matching a target controlled subject/grade (e.g. expressway vs
+provincial road vs river).
 """
 
 from __future__ import annotations
@@ -25,6 +27,74 @@ _SINGLE_PATTERN = re.compile(
     rf"\s*(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_TOKEN})",
     re.IGNORECASE,
 )
+
+_CLAUSE_SPLIT_PATTERN = re.compile(
+    r"(?:\r?\n|[；;。]+|(?=[（(][一二三四五六七八九十\d]+[）)]))"
+)
+
+# Canonical controlled subjects and their text aliases.
+# Ordering matters when normalizing free-text subject hints (e.g. 高速铁路 before 高速).
+SUBJECT_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
+    "hsr": ("高速铁路", "高铁", "high_speed_railway", "high-speed railway", "hsr"),
+    "railway": ("其他铁路", "普通铁路", "普速铁路", "铁路", "railway"),
+    "expressway": ("高速公路", "高速路", "expressway"),
+    "national": ("国道", "national"),
+    "provincial": ("省道", "provincial"),
+    "county": ("县道", "county"),
+    "township": ("乡道", "township"),
+    "river": ("河道", "护堤地", "堤防", "渠道", "river", "canal"),
+    "lake": ("湖泊", "lake"),
+    "pipeline": ("供水工程管道", "供水管道", "输水管道", "管道", "pipeline"),
+    "power_line": ("架空电力线", "电力线", "power_line", "power line"),
+    "ecological_redline": ("生态保护红线", "生态红线", "ecological_redline"),
+}
+
+
+def normalize_constraint_subject(subject: str | None) -> str | None:
+    """Normalize a subject / road_class / category hint into a canonical key."""
+    raw = str(subject or "").strip().lower()
+    if not raw:
+        return None
+    for canonical, aliases in SUBJECT_ALIAS_GROUPS.items():
+        for alias in aliases:
+            if alias.lower() == raw or alias.lower() in raw:
+                return canonical
+    if "高速" in raw and "铁" not in raw:
+        return "expressway"
+    return None
+
+
+def _split_clauses(text: str) -> list[str]:
+    """Split regulation text into semantic clauses while preserving multi-item lists."""
+    if not text:
+        return []
+    coarse = [part.strip() for part in _CLAUSE_SPLIT_PATTERN.split(text) if part and part.strip()]
+    clauses: list[str] = []
+    for chunk in coarse:
+        comma_parts = [p.strip() for p in re.split(r"[，,]+", chunk) if p and p.strip()]
+        if len(comma_parts) > 1 and sum(1 for p in comma_parts if extract_distance_constraints_m(p)) >= 2:
+            clauses.extend(comma_parts)
+        else:
+            clauses.append(chunk)
+    return clauses
+
+
+def _clause_matches_subject(clause: str, canonical_subject: str) -> bool:
+    """Return True if `clause` explicitly refers to `canonical_subject`."""
+    lowered = clause.lower()
+    if canonical_subject == "railway":
+        # Strip 高速铁路 mentions so HSR clauses are not confused with ordinary railways.
+        cleaned = lowered.replace("高速铁路", "").replace("高铁", "")
+        return any(alias in cleaned for alias in SUBJECT_ALIAS_GROUPS["railway"])
+    if canonical_subject == "expressway":
+        cleaned = lowered.replace("高速铁路", "").replace("高铁", "")
+        return any(alias in cleaned for alias in SUBJECT_ALIAS_GROUPS["expressway"])
+    aliases = SUBJECT_ALIAS_GROUPS.get(canonical_subject, ())
+    return any(alias.lower() in lowered for alias in aliases)
+
+
+def _clause_subjects(clause: str) -> set[str]:
+    return {key for key in SUBJECT_ALIAS_GROUPS if _clause_matches_subject(clause, key)}
 
 
 def _unit_multiplier(unit: str) -> tuple[float, str]:
@@ -104,10 +174,73 @@ def verify_distance_grounded_in_evidence(
     *,
     distance_m: float,
     evidence_text: str,
+    target_subject: str | None = None,
     tolerance_m: float = 1e-3,
 ) -> tuple[bool, dict[str, Any]]:
-    """Verify that `distance_m` matches a single value or interval extracted from `evidence_text`."""
+    """Verify that `distance_m` matches a single value or interval extracted from `evidence_text`.
+
+    When `target_subject` normalizes to a known controlled subject/grade, matching is
+    scoped to clauses referring to that subject whenever subject-specific clauses
+    exist in `evidence_text`, preventing cross-grade misapplication (e.g. applying
+    a 5m township-road setback to an expressway).
+    """
     target = float(distance_m)
+    canonical_subject = normalize_constraint_subject(target_subject)
+
+    if canonical_subject is not None and evidence_text:
+        clauses = _split_clauses(evidence_text)
+        matched_clauses = [
+            c for c in clauses
+            if _clause_matches_subject(c, canonical_subject) and extract_distance_constraints_m(c)
+        ]
+        other_subject_clauses = [
+            c for c in clauses
+            if (_clause_subjects(c) - {canonical_subject}) and extract_distance_constraints_m(c)
+        ]
+
+        if matched_clauses:
+            scoped_constraints = [
+                item
+                for clause in matched_clauses
+                for item in extract_distance_constraints_m(clause)
+            ]
+            for constraint in scoped_constraints:
+                if (constraint["min_m"] - tolerance_m) <= target <= (constraint["max_m"] + tolerance_m):
+                    return True, {
+                        "distance_m": target,
+                        "target_subject": canonical_subject,
+                        "matched_clauses": matched_clauses,
+                        "extracted_constraints": scoped_constraints,
+                        "matched_constraint": constraint,
+                        "reason": "matched_subject_clause",
+                    }
+            return False, {
+                "distance_m": target,
+                "mismatch_type": "subject_clause_mismatch",
+                "target_subject": canonical_subject,
+                "matched_clauses": matched_clauses,
+                "extracted_constraints": scoped_constraints,
+                "matched_constraint": None,
+                "reason": (
+                    f"distance_m={target} does not match the clause for subject "
+                    f"'{canonical_subject}' in cited evidence"
+                ),
+            }
+
+        if other_subject_clauses:
+            return False, {
+                "distance_m": target,
+                "mismatch_type": "subject_clause_mismatch",
+                "target_subject": canonical_subject,
+                "matched_clauses": [],
+                "extracted_constraints": extract_distance_constraints_m(evidence_text),
+                "matched_constraint": None,
+                "reason": (
+                    f"cited evidence specifies distance constraints for other subjects "
+                    f"but does not cover '{canonical_subject}'"
+                ),
+            }
+
     constraints = extract_distance_constraints_m(evidence_text)
 
     if not constraints:
@@ -136,6 +269,8 @@ def verify_distance_grounded_in_evidence(
 
 
 __all__ = [
+    "SUBJECT_ALIAS_GROUPS",
     "extract_distance_constraints_m",
+    "normalize_constraint_subject",
     "verify_distance_grounded_in_evidence",
 ]

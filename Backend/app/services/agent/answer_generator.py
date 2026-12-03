@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import json
 from time import monotonic
@@ -37,6 +38,139 @@ class GeneratedAnswer:
     units: tuple[AnswerUnit, ...] = ()
 
 
+_SIMPLE_JSON_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+class _IncrementalAnswerTextStreamer:
+    """Incrementally decode and emit only `"text"` string values from streamed answer JSON."""
+
+    def __init__(self, on_delta: Callable[[str], None]) -> None:
+        self._on_delta = on_delta
+        self._in_string = False
+        self._streaming_text = False
+        self._expecting_text_value = False
+        self._last_string: str | None = None
+        self._key_buf: list[str] = []
+        self._escape_buf = ""
+        self._pending_surrogate: int | None = None
+        self._has_emitted_unit = False
+        self._need_unit_separator = False
+        self._current_unit_emitted = False
+
+    def _emit_char(self, ch: str, emit_buf: list[str]) -> None:
+        if self._streaming_text:
+            if self._need_unit_separator and ch:
+                emit_buf.append("\n\n")
+                self._need_unit_separator = False
+            emit_buf.append(ch)
+            self._current_unit_emitted = True
+        else:
+            self._key_buf.append(ch)
+
+    def _flush_pending_surrogate(self, emit_buf: list[str]) -> None:
+        if self._pending_surrogate is not None:
+            self._emit_char(chr(self._pending_surrogate), emit_buf)
+            self._pending_surrogate = None
+
+    def feed(self, chunk: str) -> None:
+        if not chunk:
+            return
+        emit_buf: list[str] = []
+        for ch in chunk:
+            if not self._in_string:
+                if ch in " \t\r\n":
+                    continue
+                if ch == ":":
+                    self._expecting_text_value = self._last_string == "text"
+                elif ch in (",", "{", "}", "[", "]"):
+                    self._expecting_text_value = False
+                    self._last_string = None
+                elif ch == '"':
+                    self._in_string = True
+                    if self._expecting_text_value:
+                        self._streaming_text = True
+                        self._expecting_text_value = False
+                        self._current_unit_emitted = False
+                        self._need_unit_separator = self._has_emitted_unit
+                    else:
+                        self._streaming_text = False
+                        self._key_buf.clear()
+                else:
+                    self._expecting_text_value = False
+                continue
+
+            if self._escape_buf:
+                if self._escape_buf == "\\":
+                    if ch == "u":
+                        self._escape_buf = "\\u"
+                        continue
+                    self._flush_pending_surrogate(emit_buf)
+                    decoded = _SIMPLE_JSON_ESCAPES.get(ch, ch)
+                    self._escape_buf = ""
+                    self._emit_char(decoded, emit_buf)
+                    continue
+
+                self._escape_buf += ch
+                if len(self._escape_buf) == 6:
+                    hex_part = self._escape_buf[2:]
+                    self._escape_buf = ""
+                    try:
+                        code = int(hex_part, 16)
+                    except ValueError:
+                        self._flush_pending_surrogate(emit_buf)
+                        self._emit_char(f"\\u{hex_part}", emit_buf)
+                        continue
+                    if 0xD800 <= code <= 0xDBFF:
+                        self._flush_pending_surrogate(emit_buf)
+                        self._pending_surrogate = code
+                    elif 0xDC00 <= code <= 0xDFFF and self._pending_surrogate is not None:
+                        high = self._pending_surrogate
+                        self._pending_surrogate = None
+                        combined = 0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00)
+                        self._emit_char(chr(combined), emit_buf)
+                    else:
+                        self._flush_pending_surrogate(emit_buf)
+                        self._emit_char(chr(code), emit_buf)
+                continue
+
+            if ch == "\\":
+                self._escape_buf = "\\"
+            elif ch == '"':
+                self._flush_pending_surrogate(emit_buf)
+                if self._streaming_text:
+                    if self._current_unit_emitted:
+                        self._has_emitted_unit = True
+                    self._streaming_text = False
+                    self._need_unit_separator = False
+                    self._last_string = None
+                else:
+                    self._last_string = "".join(self._key_buf)
+                    self._key_buf.clear()
+                self._in_string = False
+            else:
+                self._flush_pending_surrogate(emit_buf)
+                self._emit_char(ch, emit_buf)
+
+        if emit_buf:
+            self._on_delta("".join(emit_buf))
+
+    def flush(self) -> None:
+        if self._pending_surrogate is not None:
+            emit_buf: list[str] = []
+            self._flush_pending_surrogate(emit_buf)
+            if emit_buf:
+                self._on_delta("".join(emit_buf))
+
+
 _READABILITY_GUIDANCE = """Answer readability requirements:
 - Follow the user's language. Answer simple questions directly and briefly.
 - For a long answer, give the conclusion first, then put important limitations in their own paragraph before supporting details or lists.
@@ -46,6 +180,7 @@ _READABILITY_GUIDANCE = """Answer readability requirements:
 - When Frozen Evidence provides a scope_type or an equivalent scope value (such as national or regional), explain that evidence-backed scope in natural language without guessing it from a standard number or name.
 - Explain counts and coverage accurately: eligible_count is the total number confirmed applicable, distinct from the number shown on the current page; unresolved_count is the number of standards in the library whose applicable scope has not been determined, not the number confirmed applicable in the requested region; coverage_complete describes whether applicable-scope facts are resolved, not whether results are paginated; next_cursor indicates whether another page is available.
 - Treat browser/GIS execution receipts as evidence that an operation ran, never as evidence that a standard applies to a region.
+- Never cite EXECUTION_RECEIPT (source=browser_gis) alone to support a business knowledge or spatial compliance claim; always cite KB_FACT (norms/standards) and/or SPATIAL_FACT (PostGIS computation results) for business and spatial claims.
 - Each unit's text must be a complete Markdown block. Preserve its facts and citation binding; do not claim anything beyond its cited evidence."""
 
 
@@ -61,6 +196,10 @@ class AnswerGenerator:
         stage_policy: LLMStagePolicy,
         model_name: str | None = None,
         audit_context: Mapping[str, Any] | None = None,
+        answer_requirements: Sequence[str] = (),
+        answer_mode: str | None = None,
+        conversation_summary: str = "",
+        on_delta: Callable[[str], None] | None = None,
     ) -> GeneratedAnswer:
         if snapshot is None or not snapshot.items:
             raise AnswerGenerationError(
@@ -71,10 +210,14 @@ class AnswerGenerator:
             question=question,
             snapshot=snapshot,
             stage_policy=stage_policy,
+            answer_requirements=answer_requirements,
+            answer_mode=answer_mode,
+            conversation_summary=conversation_summary,
         )
         execution = stage_policy.for_stage("answer_generation")
         call_id = str(uuid4())
         deadline_at = monotonic() + execution.timeout_seconds
+
         async def generate_candidate(attempt):
             remaining = deadline_at - monotonic()
             if remaining <= 0:
@@ -98,6 +241,14 @@ class AnswerGenerator:
                     "frozen_evidence_snapshot_id": snapshot.snapshot_id,
                 } if audit_context is not None else None,
             )
+            if on_delta is not None and hasattr(self.model_client, "complete_stream"):
+                streamer = _IncrementalAnswerTextStreamer(on_delta)
+                response = await self.model_client.complete_stream(
+                    call,
+                    on_delta=streamer.feed,
+                )
+                streamer.flush()
+                return response.content
             return (await self.model_client.complete(call)).content
 
         try:
@@ -122,7 +273,7 @@ class AnswerGenerator:
         audit_context: Mapping[str, Any] | None = None,
     ) -> GeneratedAnswer:
         evidence_text = "\n\n".join(
-            f"[{item.citation_id}] {item.title}\n{item.text}"
+            f"[{item.citation_id}] {item.title} (evidence_class={item.evidence_class}; source={item.source})\n{item.text}"
             for item in snapshot.items
         )
         repair_instructions = (
@@ -198,12 +349,30 @@ class AnswerGenerator:
         question: str,
         snapshot: FrozenEvidenceSnapshot,
         stage_policy: LLMStagePolicy,
+        answer_requirements: Sequence[str] = (),
+        answer_mode: str | None = None,
+        conversation_summary: str = "",
     ) -> ModelRequest:
         evidence_text = "\n\n".join(
-            f"[{item.citation_id}] {item.title}\n{item.text}"
+            f"[{item.citation_id}] {item.title} (evidence_class={item.evidence_class}; source={item.source})\n{item.text}"
             for item in snapshot.items
         )
         output_schema = self._output_schema(snapshot)
+        user_sections = [f"Question:\n{question}"]
+        if conversation_summary and str(conversation_summary).strip():
+            user_sections.append(
+                f"Conversation Summary:\n{str(conversation_summary).strip()}"
+            )
+        if answer_mode and str(answer_mode).strip():
+            user_sections.append(f"Answer Mode:\n{str(answer_mode).strip()}")
+        cleaned_requirements = [
+            str(req).strip() for req in answer_requirements if str(req).strip()
+        ]
+        if cleaned_requirements:
+            req_lines = "\n".join(f"- {req}" for req in cleaned_requirements)
+            user_sections.append(f"Controller Requirements:\n{req_lines}")
+        user_sections.append(f"Frozen Evidence:\n{evidence_text}")
+
         messages = (
             {
                 "role": "system",
@@ -218,7 +387,7 @@ class AnswerGenerator:
             },
             {
                 "role": "user",
-                "content": f"Question:\n{question}\n\nFrozen Evidence:\n{evidence_text}",
+                "content": "\n\n".join(user_sections),
             },
         )
         return ModelRequest(

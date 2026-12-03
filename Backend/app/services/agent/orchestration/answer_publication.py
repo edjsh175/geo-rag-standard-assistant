@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Mapping
+from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from app.services.agent.answer_generator import AnswerGenerationError, GeneratedAnswer
 from app.services.agent.contracts import FrozenEvidenceSnapshot
@@ -65,8 +65,11 @@ class AnswerPublicationPipeline:
         append_event: AppendEvent,
         save_snapshot: SaveSnapshot,
         is_cancelled: CancellationCheck,
+        answer_requirements: Sequence[str] = (),
+        answer_mode: str | None = None,
+        on_delta: Callable[[str], Any] | None = None,
     ) -> AnswerPublicationOutcome:
-        _, answer_snapshot = self.context_engine.project_for_answer(
+        answer_projection, answer_snapshot = self.context_engine.project_for_answer(
             frame,
             conversation_summary=conversation_summary,
         )
@@ -76,6 +79,10 @@ class AnswerPublicationPipeline:
             "question": question,
             "snapshot": snapshot,
             "stage_policy": stage_policy,
+            "conversation_summary": answer_projection.conversation_summary,
+            "answer_requirements": tuple(answer_requirements or ()),
+            "answer_mode": answer_mode,
+            "on_delta": on_delta,
             "audit_context": {
                 "principal_id": principal_id,
                 "session_id": session_id,

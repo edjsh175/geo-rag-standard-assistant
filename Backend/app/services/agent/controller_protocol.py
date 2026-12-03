@@ -195,6 +195,7 @@ class ControllerDecision:
     answer: str | None = None
     reason: str | None = None
     tool_call_id: str | None = None
+    parallel_decisions: tuple["ControllerDecision", ...] = ()
 
 
 def _protocol_identifier(value: str) -> str:

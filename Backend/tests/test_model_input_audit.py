@@ -229,3 +229,148 @@ def test_model_input_audit_identity_is_scoped_beyond_call_id_and_attempt() -> No
     )
 
     assert first.audit_id != second.audit_id
+
+
+@pytest.mark.asyncio
+async def test_model_client_default_path_uses_chat_completion_raw_and_retries_malformed_tool_json() -> None:
+    from types import SimpleNamespace
+
+    class FakeRawLLMConfig:
+        supports_reasoning = False
+
+        def __init__(self) -> None:
+            self.raw_calls = []
+            self.messages = [
+                SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="bad-json-1",
+                            function=SimpleNamespace(name="retrieve_kb", arguments="{not-json"),
+                        )
+                    ],
+                ),
+                SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="good-json-2",
+                            function=SimpleNamespace(name="retrieve_kb", arguments='{"query":"护堤地"}'),
+                        )
+                    ],
+                ),
+            ]
+
+        async def chat_completion_raw(self, **kwargs):
+            self.raw_calls.append(kwargs)
+            return self.messages.pop(0)
+
+    llm = FakeRawLLMConfig()
+    client = LLMConfigStageModelClient(llm)
+    assert client.chat_model_factory is None
+
+    controller = MainController(
+        model_client=client,
+        tool_registry=build_default_tool_registry(),
+    )
+    decision = await controller.decide(
+        question="护堤地宽度是多少？",
+        context_summary="",
+        working_evidence=(),
+        observations=(),
+        stage_policy=LLMStagePolicy(False, False),
+    )
+
+    assert len(llm.raw_calls) == 2
+    assert decision.action == "tool_call"
+    assert decision.tool == "retrieve_kb"
+    assert decision.arguments == {"query": "护堤地"}
+    assert decision.tool_call_id == "good-json-2"
+
+
+@pytest.mark.asyncio
+async def test_answer_generator_streams_decoded_text_deltas_and_preserves_audits() -> None:
+    class FakeStreamingLLMConfig:
+        supports_reasoning = False
+
+        def __init__(self) -> None:
+            self.stream_calls = []
+
+        async def stream_chat_completion(self, **kwargs):
+            self.stream_calls.append(kwargs)
+            chunks = [
+                '{"kind":"knowledge_answer","units":[',
+                '{"unit_id":"u1","text":"第一段\\',
+                'n换行内容。","citations":["E1"]},',
+                '{"unit_id":"u2","text":"第二段内容。","citations":["E1"]}',
+                ']}',
+            ]
+            for chunk in chunks:
+                yield chunk
+
+    store = InMemoryAgentStore()
+    call_audits = []
+
+    async def call_sink(entry, ctx):
+        call_audits.append((entry, ctx))
+
+    llm = FakeStreamingLLMConfig()
+    client = LLMConfigStageModelClient(
+        llm,
+        audit_sink=store.save_model_input_audit,
+        call_audit_sink=call_sink,
+    )
+    generator = AnswerGenerator(model_client=client)
+    snapshot = FrozenEvidenceSnapshot(
+        snapshot_id="frozen-stream-1",
+        session_id="sess-stream",
+        turn_id="turn-stream",
+        items=(
+            EvidenceItem(
+                evidence_id="ev-1",
+                citation_id="E1",
+                session_id="sess-stream",
+                first_turn_id="turn-stream",
+                chunk_id="chunk-1",
+                document_id="doc-1",
+                text="标准原文",
+                title="规划标准",
+                score=1.0,
+                metadata={},
+                source="kb",
+                match_type="hybrid",
+                content_hash="hash-1",
+            ),
+        ),
+    )
+    deltas: list[str] = []
+    answer = await generator.generate(
+        question="有什么要求？",
+        snapshot=snapshot,
+        stage_policy=LLMStagePolicy(False, False),
+        answer_requirements=("先给结论", "保留数字指标"),
+        answer_mode="partial",
+        conversation_summary="上一轮已定位到成都。",
+        on_delta=deltas.append,
+        audit_context={
+            "principal_id": "user-stream",
+            "session_id": "sess-stream",
+            "turn_id": "turn-stream",
+            "context_snapshot_id": "ctx-stream",
+        },
+    )
+
+    assert "".join(deltas) == "第一段\n换行内容。\n\n第二段内容。"
+    assert answer.answer == "第一段\n换行内容。\n\n第二段内容。"
+    assert answer.citations == ("E1",)
+
+    user_prompt = llm.stream_calls[0]["messages"][1]["content"]
+    assert "Conversation Summary:\n上一轮已定位到成都。" in user_prompt
+    assert "Answer Mode:\npartial" in user_prompt
+    assert "Controller Requirements:\n- 先给结论\n- 保留数字指标" in user_prompt
+
+    rows = await store.list_model_input_audits("user-stream", "sess-stream", "turn-stream")
+    assert len(rows) == 1
+    assert rows[0].stage == "answer_generation"
+    assert len(call_audits) == 1
+    assert call_audits[0][0].outcome == "success"

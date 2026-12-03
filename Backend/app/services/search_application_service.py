@@ -69,6 +69,8 @@ class SearchApplicationService:
     async def _build_agent_request_context(self, request: SearchRequest) -> dict:
         """Admit client context by authority before it reaches Agent Runtime."""
         context: dict = {}
+        if request.compliance_mode:
+            context["compliance_mode"] = True
         if request.map_context is not None:
             admitted_map, rejection_hint = admit_map_context(request.map_context)
             if admitted_map is not None:
@@ -138,111 +140,10 @@ class SearchApplicationService:
 
         mode = request.mode or "agent"
         if mode == "linear":
-            results = await self._deterministic_search(request)
-            session_id = request.session_id or f"session-{uuid4()}"
-            ledger = EvidenceLedger(session_id=session_id)
-            turn_id = f"linear-{uuid4()}"
-            admitted = ledger.add_candidates(
-                turn_id=turn_id,
-                candidates=tuple(
-                    RetrievalCandidate.from_document_result(result)
-                    for result in results
-                ),
-            )
-            if not admitted:
-                return SearchResponse(
-                    query=request.query,
-                    results=results,
-                    total_count=len(results),
-                    search_time=(datetime.now() - started_at).total_seconds(),
-                    search_mode=request.search_mode,
-                    generated_answer=None,
-                    session_id=session_id,
-                    final_mode="linear",
-                    publication_state="insufficient_evidence",
-                )
-            snapshot = ledger.freeze(
-                turn_id=turn_id,
-                evidence_ids=[item.evidence_id for item in admitted],
-            )
-            main_model_name = self._resolve_main_model(thinking=False)
-            working_evidence = [
-                {
-                    "evidence_id": item.evidence_id,
-                    "citation_id": item.citation_id,
-                    "title": item.title,
-                    "excerpt": item.text[:800],
-                    "score": item.score,
-                }
-                for item in snapshot.items
-            ]
-            frame = self.agent_runtime.context_engine.build_frame(
-                session_id=session_id,
+            return await self._execute_linear(
+                request,
                 principal_id=principal_id,
-                question=request.query,
-                events=(),
-                working_evidence=working_evidence,
-                current_turn_id=turn_id,
-            )
-            linear_events: list[AgentEvent] = []
-            linear_snapshots: list[tuple[object, str]] = []
-
-            async def append_linear_event(event: AgentEvent) -> None:
-                linear_events.append(event)
-
-            async def save_linear_snapshot(snapshot_record: object, stage: str) -> None:
-                linear_snapshots.append((snapshot_record, stage))
-
-            async def linear_not_cancelled() -> bool:
-                return False
-
-            publication_outcome = await self.agent_runtime.answer_publication_pipeline.run(
-                question=request.query,
-                snapshot=snapshot,
-                frame=frame,
-                conversation_summary="",
-                stage_policy=LLMStagePolicy(
-                    user_thinking=False,
-                    endpoint_supports_reasoning=False,
-                ),
-                model_name=main_model_name,
-                reviewer_enabled=request.reviewer_enabled,
-                principal_id=principal_id,
-                session_id=session_id,
-                turn_id=turn_id,
-                trace_id=f"linear-trace-{uuid4()}",
-                append_event=append_linear_event,
-                save_snapshot=save_linear_snapshot,
-                is_cancelled=linear_not_cancelled,
-            )
-            if publication_outcome.terminal_state is None:
-                if publication_outcome.answer is None:
-                    raise RuntimeError("linear publication pipeline returned no answer")
-                publication_state = "published"
-                published = PublishedResult.publish(
-                    text=publication_outcome.answer.answer,
-                    publication_state=publication_state,
-                    map_action=None,
-                )
-            else:
-                publication_state = publication_outcome.terminal_state
-                published = PublishedResult.safe_fallback(
-                    publication_state=publication_state,
-                    fallback_text=str(publication_outcome.message or "答案未发布。"),
-                )
-            elapsed = (datetime.now() - started_at).total_seconds()
-            return SearchResponse(
-                query=request.query,
-                results=results,
-                total_count=len(results),
-                search_time=elapsed,
-                search_mode=request.search_mode,
-                generated_answer=published.visible_text,
-                generation_time=elapsed,
-                session_id=session_id,
-                final_mode="linear",
-                publication_state=publication_state,
-                map_action=published.map_action,
+                started_at=started_at,
             )
 
         session_id = request.session_id or f"session-{uuid4()}"
@@ -292,6 +193,121 @@ class SearchApplicationService:
             continuation_token=getattr(run_result, "continuation_token", None),
             remaining_steps=getattr(run_result, "remaining_steps", None),
             remaining_seconds=getattr(run_result, "remaining_seconds", None),
+        )
+
+
+    async def _execute_linear(
+        self,
+        request: SearchRequest,
+        *,
+        principal_id: str,
+        started_at: datetime,
+    ) -> SearchResponse:
+        results = await self._deterministic_search(request)
+        session_id = request.session_id or f"session-{uuid4()}"
+        ledger = EvidenceLedger(session_id=session_id)
+        turn_id = f"linear-{uuid4()}"
+        admitted = ledger.add_candidates(
+            turn_id=turn_id,
+            candidates=tuple(
+                RetrievalCandidate.from_document_result(result)
+                for result in results
+            ),
+        )
+        if not admitted:
+            return SearchResponse(
+                query=request.query,
+                results=results,
+                total_count=len(results),
+                search_time=(datetime.now() - started_at).total_seconds(),
+                search_mode=request.search_mode,
+                generated_answer=None,
+                session_id=session_id,
+                final_mode="linear",
+                publication_state="insufficient_evidence",
+            )
+        snapshot = ledger.freeze(
+            turn_id=turn_id,
+            evidence_ids=[item.evidence_id for item in admitted],
+        )
+        main_model_name = self._resolve_main_model(thinking=False)
+        working_evidence = [
+            {
+                "evidence_id": item.evidence_id,
+                "citation_id": item.citation_id,
+                "title": item.title,
+                "excerpt": item.text[:800],
+                "score": item.score,
+            }
+            for item in snapshot.items
+        ]
+        frame = self.agent_runtime.context_engine.build_frame(
+            session_id=session_id,
+            principal_id=principal_id,
+            question=request.query,
+            events=(),
+            working_evidence=working_evidence,
+            current_turn_id=turn_id,
+        )
+        linear_events: list[AgentEvent] = []
+        linear_snapshots: list[tuple[object, str]] = []
+
+        async def append_linear_event(event: AgentEvent) -> None:
+            linear_events.append(event)
+
+        async def save_linear_snapshot(snapshot_record: object, stage: str) -> None:
+            linear_snapshots.append((snapshot_record, stage))
+
+        async def linear_not_cancelled() -> bool:
+            return False
+
+        publication_outcome = await self.agent_runtime.answer_publication_pipeline.run(
+            question=request.query,
+            snapshot=snapshot,
+            frame=frame,
+            conversation_summary="",
+            stage_policy=LLMStagePolicy(
+                user_thinking=False,
+                endpoint_supports_reasoning=False,
+            ),
+            model_name=main_model_name,
+            reviewer_enabled=request.reviewer_enabled,
+            principal_id=principal_id,
+            session_id=session_id,
+            turn_id=turn_id,
+            trace_id=f"linear-trace-{uuid4()}",
+            append_event=append_linear_event,
+            save_snapshot=save_linear_snapshot,
+            is_cancelled=linear_not_cancelled,
+        )
+        if publication_outcome.terminal_state is None:
+            if publication_outcome.answer is None:
+                raise RuntimeError("linear publication pipeline returned no answer")
+            publication_state = "published"
+            published = PublishedResult.publish(
+                text=publication_outcome.answer.answer,
+                publication_state=publication_state,
+                map_action=None,
+            )
+        else:
+            publication_state = publication_outcome.terminal_state
+            published = PublishedResult.safe_fallback(
+                publication_state=publication_state,
+                fallback_text=str(publication_outcome.message or "答案未发布。"),
+            )
+        elapsed = (datetime.now() - started_at).total_seconds()
+        return SearchResponse(
+            query=request.query,
+            results=results,
+            total_count=len(results),
+            search_time=elapsed,
+            search_mode=request.search_mode,
+            generated_answer=published.visible_text,
+            generation_time=elapsed,
+            session_id=session_id,
+            final_mode="linear",
+            publication_state=publication_state,
+            map_action=published.map_action,
         )
 
     async def stream(

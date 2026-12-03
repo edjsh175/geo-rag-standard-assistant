@@ -42,9 +42,16 @@ class GeometryRefStore:
     def __init__(self) -> None:
         self._geometries: dict[str, dict[str, Any]] = {}
         self._labels: dict[str, str | None] = {}
+        self._metadata: dict[str, dict[str, Any]] = {}
         self._next_ordinal: int = 1
 
-    def put(self, geometry: Mapping[str, Any], *, label: str | None = None) -> str:
+    def put(
+        self,
+        geometry: Mapping[str, Any],
+        *,
+        label: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> str:
         """Register a GeoJSON geometry and return its stable session handle."""
         if not isinstance(geometry, Mapping) or not isinstance(geometry.get("type"), str):
             raise ValueError("geometry must be a GeoJSON mapping with a string 'type'")
@@ -52,6 +59,7 @@ class GeometryRefStore:
         self._next_ordinal += 1
         self._geometries[ref] = copy.deepcopy(dict(geometry))
         self._labels[ref] = label
+        self._metadata[ref] = copy.deepcopy(dict(metadata)) if metadata is not None else {}
         return ref
 
     def get(self, geometry_ref: str) -> dict[str, Any]:
@@ -59,6 +67,12 @@ class GeometryRefStore:
         if geometry_ref not in self._geometries:
             raise KeyError(f"unknown geometry_ref: {geometry_ref}")
         return copy.deepcopy(self._geometries[geometry_ref])
+
+    def get_metadata(self, geometry_ref: str) -> dict[str, Any]:
+        """Return a copy of stored metadata for `geometry_ref`, or raise KeyError."""
+        if geometry_ref not in self._geometries:
+            raise KeyError(f"unknown geometry_ref: {geometry_ref}")
+        return copy.deepcopy(self._metadata.get(geometry_ref, {}))
 
     def summarize(self, geometry_ref: str) -> dict[str, Any]:
         """Return a compact metadata summary without exposing coordinate arrays."""
@@ -80,6 +94,70 @@ class GeometryRefStore:
 
     def __len__(self) -> int:
         return len(self._geometries)
+
+    def export_state(self) -> dict[str, Any]:
+        """Serialize all registered geometry handles, labels, and metadata."""
+        if not self._geometries:
+            return {}
+        return {
+            "version": 1,
+            "next_ordinal": self._next_ordinal,
+            "entries": {
+                ref: {
+                    "geometry": copy.deepcopy(geom),
+                    "label": self._labels.get(ref),
+                    "metadata": copy.deepcopy(self._metadata.get(ref, {})),
+                }
+                for ref, geom in self._geometries.items()
+            },
+        }
+
+    def load_state(self, state: Mapping[str, Any] | None) -> None:
+        """Restore geometry handles, labels, and metadata from exported state."""
+        if not isinstance(state, Mapping) or not state:
+            return
+        raw_entries = state.get("entries")
+        if not isinstance(raw_entries, Mapping):
+            return
+
+        geometries: dict[str, dict[str, Any]] = {}
+        labels: dict[str, str | None] = {}
+        metadata: dict[str, dict[str, Any]] = {}
+        max_ordinal = 0
+
+        for ref, entry in raw_entries.items():
+            if not isinstance(ref, str) or not isinstance(entry, Mapping):
+                continue
+            geom = entry.get("geometry")
+            if not isinstance(geom, Mapping) or not isinstance(geom.get("type"), str):
+                continue
+            geometries[ref] = copy.deepcopy(dict(geom))
+            raw_label = entry.get("label")
+            labels[ref] = str(raw_label) if raw_label is not None else None
+            raw_meta = entry.get("metadata")
+            metadata[ref] = copy.deepcopy(dict(raw_meta)) if isinstance(raw_meta, Mapping) else {}
+            if ref.startswith("geom_"):
+                suffix = ref.removeprefix("geom_")
+                if suffix.isdigit():
+                    max_ordinal = max(max_ordinal, int(suffix))
+
+        raw_next = state.get("next_ordinal")
+        next_ordinal = (
+            int(raw_next)
+            if isinstance(raw_next, int) and not isinstance(raw_next, bool)
+            else (max_ordinal + 1)
+        )
+        self._geometries = geometries
+        self._labels = labels
+        self._metadata = metadata
+        self._next_ordinal = max(next_ordinal, max_ordinal + 1, 1)
+
+    @classmethod
+    def from_state(cls, state: Mapping[str, Any] | None) -> "GeometryRefStore":
+        """Create a GeometryRefStore populated from exported state."""
+        store = cls()
+        store.load_state(state)
+        return store
 
 
 __all__ = ["GeometryRefStore"]

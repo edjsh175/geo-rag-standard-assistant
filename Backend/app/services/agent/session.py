@@ -8,6 +8,7 @@ from typing import Any, Mapping
 from app.models.agent_context import ConversationMemoryStateRecord
 from app.services.agent.evidence import EvidenceLedger
 from app.services.agent.events import AgentEvent
+from app.services.agent.geometry_store import GeometryRefStore
 from app.services.agent.identity import IdentityResolution
 
 
@@ -31,6 +32,8 @@ class PendingBrowserExecution:
     retrieval_constraints: Any
     main_model_name: str | None
     session_id: str = ""
+    geometry_state: Mapping[str, Any] = field(default_factory=dict)
+    arguments: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -44,6 +47,7 @@ class AgentSession:
     identity_resolution: IdentityResolution | None = None
     conversation_memory: ConversationMemoryStateRecord | None = None
     audit_degraded: bool = False
+    geometry_store: GeometryRefStore = field(default_factory=GeometryRefStore)
 
     def new_turn_id(self) -> str:
         turn_id = f"turn-{self.next_turn_number}"

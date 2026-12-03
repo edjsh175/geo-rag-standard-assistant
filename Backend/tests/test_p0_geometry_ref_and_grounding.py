@@ -596,3 +596,452 @@ def test_geosql_compiler_uses_0_00001_simplify_tolerance() -> None:
     )
     assert "ST_SimplifyPreserveTopology(geometry, 0.00001)" in compiled.sql
     assert "ST_SimplifyPreserveTopology(geometry, 0.001)" not in compiled.sql
+
+
+# ---------------------------------------------------------------------------
+# 5. Compliance-mode strict evidence requirement & clause-level subject guard
+# ---------------------------------------------------------------------------
+
+
+def test_parameter_grounding_clause_subject_binding_rejects_cross_grade_mismatch() -> None:
+    # Expressways require 30m; provincial/township distances (15m / 5m) in the same
+    # article must be rejected when target_subject is expressway.
+    ok_exp, _ = verify_distance_grounded_in_evidence(
+        distance_m=30.0,
+        evidence_text=HIGHWAY_REGULATION_TEXT,
+        target_subject="expressway",
+    )
+    assert ok_exp is True
+
+    bad_exp_15, details_15 = verify_distance_grounded_in_evidence(
+        distance_m=15.0,
+        evidence_text=HIGHWAY_REGULATION_TEXT,
+        target_subject="expressway",
+    )
+    assert bad_exp_15 is False
+    assert details_15["mismatch_type"] == "subject_clause_mismatch"
+
+    bad_exp_5, details_5 = verify_distance_grounded_in_evidence(
+        distance_m=5.0,
+        evidence_text=HIGHWAY_REGULATION_TEXT,
+        target_subject="高速公路",
+    )
+    assert bad_exp_5 is False
+    assert details_5["mismatch_type"] == "subject_clause_mismatch"
+
+    # Provincial road requires 15m, must reject 30m
+    ok_prov, _ = verify_distance_grounded_in_evidence(
+        distance_m=15.0,
+        evidence_text=HIGHWAY_REGULATION_TEXT,
+        target_subject="provincial",
+    )
+    assert ok_prov is True
+    bad_prov, _ = verify_distance_grounded_in_evidence(
+        distance_m=30.0,
+        evidence_text=HIGHWAY_REGULATION_TEXT,
+        target_subject="provincial",
+    )
+    assert bad_prov is False
+
+    # Railway vs High-Speed Railway distinction
+    rail_text = "（一）城市市区：高速铁路为10米，其他铁路为8米。"
+    assert verify_distance_grounded_in_evidence(
+        distance_m=10.0, evidence_text=rail_text, target_subject="高速铁路"
+    )[0] is True
+    assert verify_distance_grounded_in_evidence(
+        distance_m=8.0, evidence_text=rail_text, target_subject="高速铁路"
+    )[0] is False
+    assert verify_distance_grounded_in_evidence(
+        distance_m=8.0, evidence_text=rail_text, target_subject="railway"
+    )[0] is True
+
+
+@pytest.mark.asyncio
+async def test_compliance_mode_requires_source_evidence_and_infers_subject_from_geosql_metadata() -> None:
+    ledger = EvidenceLedger(session_id="sess-compliance-strict")
+    ev_id = _seed_regulation_evidence(ledger)
+    spatial = _RecordingSpatialService()
+    executor = _StubGeoSQLExecutor(
+        [
+            {
+                "feature_code": "OSM-HW-1",
+                "category": "highway",
+                "road_class": "expressway",
+                "name": "京昆高速",
+                "geometry": LINE_NORTH,
+            }
+        ]
+    )
+
+    # Default non-compliance mode still allows generic create_buffer without source_evidence_id
+    generic_runtime = ToolRuntime(
+        retrieval_port=_DummyRetrievalPort(),
+        evidence_ledger=ledger,
+        spatial_service=spatial,
+        require_buffer_evidence=False,
+    )
+    generic_obs = await generic_runtime.execute(
+        turn_id="t1",
+        call=ToolCall(
+            tool_call_id="generic-buf",
+            name="create_buffer",
+            arguments={"geometry": LINE_NORTH, "distance_m": 25.0},
+        ),
+    )
+    assert generic_obs.status == "ok"
+
+    # Strict compliance mode fails closed when source_evidence_id is omitted
+    strict_runtime = ToolRuntime(
+        retrieval_port=_DummyRetrievalPort(),
+        evidence_ledger=ledger,
+        spatial_service=spatial,
+        geosql_executor=executor,
+        require_buffer_evidence=True,
+    )
+    missing_ev_obs = await strict_runtime.execute(
+        turn_id="t1",
+        call=ToolCall(
+            tool_call_id="strict-no-ev",
+            name="create_buffer",
+            arguments={"geometry": LINE_NORTH, "distance_m": 30.0},
+        ),
+    )
+    assert missing_ev_obs.status == "failed"
+    assert missing_ev_obs.payload["error_code"] == "MISSING_SOURCE_EVIDENCE_ID"
+
+    # GeoSQL stores road_class='expressway' in GeometryRefStore metadata;
+    # passing distance_m=5.0 even with valid ev_id must fail with PARAMETER_SUBJECT_MISMATCH
+    geo_obs = await strict_runtime.execute(
+        turn_id="t1",
+        call=ToolCall(
+            tool_call_id="strict-geosql",
+            name="query_geospatial_data",
+            arguments={
+                "operation": "select",
+                "target_table": "spatial_control_features",
+                "select_fields": ["feature_code", "category", "road_class", "name", "geometry"],
+                "limit": 5,
+            },
+        ),
+    )
+    assert geo_obs.status == "ok"
+    hw_ref = geo_obs.payload["result"]["geometry_ref"]
+
+    mismatch_obs = await strict_runtime.execute(
+        turn_id="t1",
+        call=ToolCall(
+            tool_call_id="strict-wrong-grade",
+            name="create_buffer",
+            arguments={
+                "geometry_ref": hw_ref,
+                "distance_m": 5.0,
+                "source_evidence_id": ev_id,
+            },
+        ),
+    )
+    assert mismatch_obs.status == "failed"
+    assert mismatch_obs.payload["error_code"] == "PARAMETER_SUBJECT_MISMATCH"
+
+    # Passing distance_m=30.0 succeeds and records inferred constraint_subject
+    ok_obs = await strict_runtime.execute(
+        turn_id="t1",
+        call=ToolCall(
+            tool_call_id="strict-ok",
+            name="create_buffer",
+            arguments={
+                "geometry_ref": hw_ref,
+                "distance_m": 30.0,
+                "source_evidence_id": ev_id,
+            },
+        ),
+    )
+    assert ok_obs.status == "ok"
+    assert ok_obs.payload["result"]["parameter_grounding_verified"] is True
+    assert ok_obs.payload["result"]["constraint_subject"] == "expressway"
+
+    # Adversarial cross-grade override: LLM passes constraint_subject="乡道" on expressway geometry_ref;
+    # authoritative PostGIS metadata ("expressway") MUST prevail and block distance_m=5.0.
+    override_obs = await strict_runtime.execute(
+        turn_id="t1",
+        call=ToolCall(
+            tool_call_id="strict-adv-override",
+            name="create_buffer",
+            arguments={
+                "geometry_ref": hw_ref,
+                "distance_m": 5.0,
+                "source_evidence_id": ev_id,
+                "constraint_subject": "乡道",
+            },
+        ),
+    )
+    assert override_obs.status == "failed"
+    assert override_obs.payload["error_code"] == "PARAMETER_SUBJECT_MISMATCH"
+    assert override_obs.payload["constraint_subject"] == "expressway"
+
+
+@pytest.mark.asyncio
+async def test_geometry_ref_store_survives_browser_interrupt_and_new_runtime_resume() -> None:
+    from app.services.agent.answer_generator import GeneratedAnswer
+    from app.services.agent.controller_protocol import ControllerDecision
+    from app.services.agent.runtime import AgentRunRequest, AgentRuntime
+    from app.services.agent.store import InMemoryAgentStore
+
+    spatial = _RecordingSpatialService()
+
+    class _RegAndGeoRetrievalPort:
+        async def retrieve(self, query: Any) -> RetrievalResult:
+            doc = DocumentResult(
+                id="doc-highway-reg",
+                title="公路安全保护条例第十一条",
+                content=HIGHWAY_REGULATION_TEXT,
+                similarity=0.96,
+                file_type="md",
+                file_size=1024,
+                upload_time="2026-01-01T00:00:00Z",
+                metadata={"title": "公路安全保护条例第十一条"},
+            )
+            return RetrievalResult(
+                candidates=(
+                    RetrievalCandidate(
+                        chunk_id="chunk-highway-art11",
+                        document_id="doc-highway-reg",
+                        text=HIGHWAY_REGULATION_TEXT,
+                        title="公路安全保护条例第十一条",
+                        score=0.96,
+                        metadata={"title": "公路安全保护条例第十一条"},
+                        provenance=RetrievalProvenance(source="vector", match_type="dense"),
+                        source_result=doc,
+                    ),
+                ),
+                embedding_available=True,
+                diagnostics=RetrievalDiagnostics(vector_count=1),
+            )
+
+        async def fetch_chunks(self, chunk_ids: Any) -> list[Any]:
+            return []
+
+    class _PreInterruptController:
+        def __init__(self) -> None:
+            self.step = 0
+            self.evidence_ids: list[str] = []
+
+        async def decide(self, *, observations: Any, **kwargs: Any) -> Any:
+            self.step += 1
+            if self.step == 1:
+                return ControllerDecision(
+                    action="tool_call",
+                    tool="retrieve_kb",
+                    arguments={"query": "高速公路建筑控制区退距"},
+                    tool_call_id="step-1-kb",
+                )
+            if self.step == 2:
+                self.evidence_ids.extend(observations[-1].payload["evidence_ids"])
+                return ControllerDecision(
+                    action="tool_call",
+                    tool="query_geospatial_data",
+                    arguments={
+                        "operation": "select",
+                        "target_table": "spatial_control_features",
+                        "select_fields": ["feature_code", "category", "road_class", "name", "geometry"],
+                        "limit": 5,
+                    },
+                    tool_call_id="step-2-geosql",
+                )
+            if self.step == 3:
+                hw_ref = observations[-1].payload["result"]["geometry_ref"]
+                assert hw_ref == "geom_01"
+                return ControllerDecision(
+                    action="tool_call",
+                    tool="create_buffer",
+                    arguments={
+                        "geometry_ref": hw_ref,
+                        "distance_m": 30.0,
+                        "source_evidence_id": self.evidence_ids[0],
+                    },
+                    tool_call_id="step-3-buffer",
+                )
+            if self.step == 4:
+                buf_ref = observations[-1].payload["result"]["geometry_ref"]
+                assert buf_ref == "geom_02"
+                return ControllerDecision(
+                    action="tool_call",
+                    tool="spatial_overlay",
+                    arguments={
+                        "left": {"geometry": SITE_POLYGON},
+                        "right": {"geometry_ref": buf_ref},
+                        "operation": "intersection",
+                    },
+                    tool_call_id="step-4-overlay",
+                )
+            if self.step == 5:
+                ov_ref = observations[-1].payload["result"]["geometry_ref"]
+                assert ov_ref == "geom_03"
+                return ControllerDecision(
+                    action="tool_call",
+                    tool="locate_map",
+                    arguments={"longitude": 104.064, "latitude": 30.660, "zoom": 15},
+                    tool_call_id="step-5-locate-interrupt",
+                )
+            raise AssertionError(f"unexpected step {self.step}")
+
+    class _PostResumeController:
+        def __init__(self) -> None:
+            self.step = 0
+
+        async def decide(self, *, observations: Any, **kwargs: Any) -> Any:
+            self.step += 1
+            if self.step == 1:
+                return ControllerDecision(
+                    action="tool_call",
+                    tool="render_geojson_layer",
+                    arguments={
+                        "geometry_ref": "geom_03",
+                        "name": "[压占冲突] 绕城高速",
+                    },
+                    tool_call_id="step-6-render-geom03",
+                )
+            if self.step == 2:
+                ev_ids = [
+                    obs.payload["evidence_id"]
+                    for obs in observations
+                    if isinstance(obs.payload, dict) and obs.payload.get("evidence_id")
+                ]
+                return ControllerDecision(
+                    action="compose_answer",
+                    arguments={
+                        "answer_kind": "knowledge_answer",
+                        "selected_evidence_ids": ev_ids,
+                    },
+                    tool_call_id="step-7-compose",
+                )
+            raise AssertionError(f"unexpected resume step {self.step}")
+
+    class _AnswerGen:
+        async def generate(self, *, question: str, snapshot: Any, stage_policy: Any) -> GeneratedAnswer:
+            return GeneratedAnswer(
+                kind="knowledge_answer",
+                answer="已完成合规分析与图层渲染。",
+                citations=tuple(item.citation_id for item in snapshot.items),
+            )
+
+    store = InMemoryAgentStore()
+    runtime_1 = AgentRuntime(
+        retrieval_port=_RegAndGeoRetrievalPort(),
+        controller=_PreInterruptController(),
+        answer_generator=_AnswerGen(),
+        session_store=store,
+        spatial_service=spatial,
+    )
+
+    # Inject a stub GeoSQL executor onto runtime_1's tool_runtime via monkeypatching GeoQueryExecutor
+    from app.services import geosql as geosql_mod
+    from app.services.agent import tool_runtime as tr_mod
+
+    orig_executor = tr_mod.GeoQueryExecutor
+    tr_mod.GeoQueryExecutor = lambda: _StubGeoSQLExecutor(  # type: ignore[assignment]
+        [
+            {
+                "feature_code": "G4202-N",
+                "category": "highway",
+                "road_class": "expressway",
+                "name": "绕城高速",
+                "geometry": LINE_NORTH,
+            }
+        ]
+    )
+    try:
+        interrupt_1 = await runtime_1.run(
+            AgentRunRequest(
+                question="评估该地块与绕城高速30m退距的压占冲突并高亮显示",
+                session_id="sess-geom-durability",
+                principal_id="admin:test",
+                request_context={
+                    "compliance_mode": True,
+                    "browser_observations": {
+                        "map_context": {
+                            "ready": True,
+                            "supported_tools": ["locate_map", "render_geojson_layer"],
+                        }
+                    },
+                },
+            )
+        )
+    finally:
+        tr_mod.GeoQueryExecutor = orig_executor
+
+    assert interrupt_1.publication_state == "tool_execution_required"
+    assert interrupt_1.pending_tool_call_id == "step-5-locate-interrupt"
+    assert interrupt_1.continuation_token
+
+    # Verify geometry_state was durably snapshotted on PendingBrowserExecution and request_context stays clean
+    persisted_pending = await store.get_pending_execution("admin:test", "sess-geom-durability")
+    assert persisted_pending is not None
+    assert "__geometry_store__" not in persisted_pending.request_context
+    assert set(persisted_pending.geometry_state["entries"].keys()) == {"geom_01", "geom_02", "geom_03"}
+
+    # Simulate process restart / cold session reload: wipe in-memory session.geometry_store
+    loaded_session = await store.get_session("admin:test", "sess-geom-durability")
+    assert loaded_session is not None
+    loaded_session.geometry_store = GeometryRefStore()
+
+    # Resume on a BRAND NEW AgentRuntime instance
+    runtime_2 = AgentRuntime(
+        retrieval_port=_RegAndGeoRetrievalPort(),
+        controller=_PostResumeController(),
+        answer_generator=_AnswerGen(),
+        session_store=store,
+        spatial_service=spatial,
+    )
+    interrupt_2 = await runtime_2.run(
+        AgentRunRequest(
+            question="ignored",
+            session_id="sess-geom-durability",
+            principal_id="admin:test",
+            continuation_token=interrupt_1.continuation_token,
+            browser_tool_receipt={
+                "tool_call_id": interrupt_1.pending_tool_call_id,
+                "tool_name": "locate_map",
+                "status": "succeeded",
+                "output": {"ok": True},
+                "effect": {"status": "applied", "state_revision": 1},
+                "map_context": {
+                    "ready": True,
+                    "supported_tools": ["locate_map", "render_geojson_layer"],
+                    "revision": 1,
+                },
+            },
+        )
+    )
+
+    assert interrupt_2.publication_state == "tool_execution_required"
+    assert interrupt_2.pending_tool_call_id == "step-6-render-geom03"
+    assert interrupt_2.answer is not None
+    assert interrupt_2.answer.type == "render_geojson_layer"
+    assert interrupt_2.answer.payload["geometry_ref"] == "geom_03"
+    assert interrupt_2.answer.payload["geojson"]["type"] == OVERLAP_POLYGON["type"]
+    assert tuple(tuple(tuple(pt) for pt in ring) for ring in OVERLAP_POLYGON["coordinates"]) == (
+        interrupt_2.answer.payload["geojson"]["coordinates"]
+    )
+
+    # Complete the second browser action and verify publication
+    final_res = await runtime_2.run(
+        AgentRunRequest(
+            question="ignored",
+            session_id="sess-geom-durability",
+            principal_id="admin:test",
+            continuation_token=interrupt_2.continuation_token,
+            browser_tool_receipt={
+                "tool_call_id": interrupt_2.pending_tool_call_id,
+                "tool_name": "render_geojson_layer",
+                "status": "succeeded",
+                "output": {"layer_id": "layer-conflict"},
+                "effect": {"status": "applied", "state_revision": 2},
+                "map_context": {
+                    "ready": True,
+                    "supported_tools": ["locate_map", "render_geojson_layer"],
+                    "revision": 2,
+                },
+            },
+        )
+    )
+    assert final_res.publication_state == "published"

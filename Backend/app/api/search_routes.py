@@ -4,11 +4,12 @@ Search API routes.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 import json
 import logging
 from types import SimpleNamespace
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -149,18 +150,80 @@ def _build_search_application_service(
     )
 
 
-def get_search_application_service(
-    search_service: SearchService = Depends(SearchService),
-    asset_service: DocumentAssetService = Depends(DocumentAssetService),
-    contract_service: DocumentContractService = Depends(DocumentContractService),
-    document_repository: DocumentRepository = Depends(DocumentRepository),
-) -> SearchApplicationService:
-    return _build_search_application_service(
-        search_service=search_service,
-        asset_service=asset_service,
-        contract_service=contract_service,
-        document_repository=document_repository,
-    )
+_default_search_application_service: SearchApplicationService | None = None
+_default_search_service: SearchService | None = None
+_default_asset_service: DocumentAssetService | None = None
+_default_contract_service: DocumentContractService | None = None
+_default_document_repository: DocumentRepository | None = None
+
+
+def _get_default_search_application_service() -> SearchApplicationService:
+    global _default_search_application_service
+    global _default_search_service
+    global _default_asset_service
+    global _default_contract_service
+    global _default_document_repository
+    if _default_search_application_service is None:
+        if _default_search_service is None:
+            _default_search_service = SearchService()
+        if _default_asset_service is None:
+            _default_asset_service = DocumentAssetService()
+        if _default_contract_service is None:
+            _default_contract_service = DocumentContractService()
+        if _default_document_repository is None:
+            _default_document_repository = DocumentRepository()
+        _default_search_application_service = _build_search_application_service(
+            search_service=_default_search_service,
+            asset_service=_default_asset_service,
+            contract_service=_default_contract_service,
+            document_repository=_default_document_repository,
+        )
+    return _default_search_application_service
+
+
+def reset_search_application_service_cache() -> None:
+    global _default_search_application_service
+    global _default_search_service
+    global _default_asset_service
+    global _default_contract_service
+    global _default_document_repository
+    _default_search_application_service = None
+    _default_search_service = None
+    _default_asset_service = None
+    _default_contract_service = None
+    _default_document_repository = None
+
+
+async def close_cached_search_resources() -> None:
+    """Close cached retrieval/reranker HTTP resources on shutdown."""
+    targets: list[Any] = []
+    if _default_search_application_service is not None:
+        retrieval_port = getattr(_default_search_application_service, "retrieval_port", None)
+        if retrieval_port is not None:
+            targets.append(retrieval_port)
+            reranker = getattr(retrieval_port, "reranker", None)
+            if reranker is not None:
+                targets.append(reranker)
+    if _default_search_service is not None:
+        adapter = getattr(_default_search_service, "retrieval_adapter", None)
+        if adapter is not None:
+            targets.append(adapter)
+            reranker = getattr(adapter, "reranker", None)
+            if reranker is not None:
+                targets.append(reranker)
+    seen: set[int] = set()
+    for target in targets:
+        if id(target) in seen:
+            continue
+        seen.add(id(target))
+        aclose = getattr(target, "aclose", None)
+        if callable(aclose):
+            await aclose()
+    reset_search_application_service_cache()
+
+
+def get_search_application_service() -> SearchApplicationService:
+    return _get_default_search_application_service()
 
 
 @public_router.get("/health", response_model=HealthCheckResponse)

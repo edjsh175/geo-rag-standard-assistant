@@ -48,6 +48,9 @@ class ContextProjector:
                 "title": item.title,
                 "excerpt": item.text[:800],
                 "score": item.score,
+                "evidence_class": item.evidence_class,
+                "source": item.source,
+                "is_active": True,
                 "publication_token_cost": self.context_engine.budget_manager.estimate_publication_evidence_tokens([item]),
             }
             for item in working_items
@@ -60,6 +63,9 @@ class ContextProjector:
                 "title": item.title,
                 "excerpt": item.text[:800],
                 "score": item.score,
+                "evidence_class": item.evidence_class,
+                "source": item.source,
+                "is_active": False,
                 "publication_token_cost": self.context_engine.budget_manager.estimate_publication_evidence_tokens([item]),
             }
             for item in historical_items

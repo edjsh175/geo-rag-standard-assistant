@@ -27,7 +27,7 @@ from app.services.agent.controller import ControllerOutputError
 from app.services.agent.context import ContextEngine
 from app.services.agent.contracts import FrozenEvidenceSnapshot, MapAction
 from app.services.agent.events import AgentEvent
-from app.services.agent.graph import PlanningGraphContext, build_planning_graph
+from app.services.agent.loop import run_agent_loop
 from app.services.agent.orchestration import (
     AnswerPublicationPipeline,
     ContextProjector,
@@ -72,8 +72,8 @@ class AgentRunRequest:
     principal_id: str
     reviewer_enabled: bool = False
     thinking: bool = False
-    max_steps: int = 16
-    max_elapsed_seconds: float = 60.0
+    max_steps: int = 24
+    max_elapsed_seconds: float = 180.0
     request_context: Mapping[str, Any] = field(default_factory=dict)
     continuation_token: str | None = None
     browser_tool_receipt: Mapping[str, Any] | None = None
@@ -343,6 +343,7 @@ class AgentRuntime:
         self.endpoint_supports_reasoning = bool(
             getattr(model_client, "supports_reasoning", False)
         )
+        self._cancelled_turns: set[tuple[str, str, str]] = set()
 
     async def request_cancellation(
         self,
@@ -384,6 +385,12 @@ class AgentRuntime:
             ),
         )
         persisted = await self._persist_event(principal_id, event)
+        cancelled_turns = getattr(self, "_cancelled_turns", None)
+        if cancelled_turns is None:
+            cancelled_turns = set()
+            self._cancelled_turns = cancelled_turns
+        turn_key = (principal_id.strip(), session_id.strip(), turn_id)
+        cancelled_turns.add(turn_key)
 
         pending = None
         if hasattr(self.session_store, "get_pending_execution"):
@@ -471,6 +478,9 @@ class AgentRuntime:
             initial_steps=prepared.initial_steps,
         )
         registry = getattr(self.controller, "tool_registry", None) or build_default_tool_registry()
+        prior_kb_calls = sum(
+            1 for obs in prepared.observations if obs.tool_name == "retrieve_kb"
+        )
         tool_runtime = ToolRuntime(
             retrieval_port=self.retrieval_port,
             evidence_ledger=prepared.session.evidence_ledger,
@@ -479,6 +489,9 @@ class AgentRuntime:
             retrieval_constraints=prepared.retrieval_constraints,
             standard_scope=RegionScopeProjector.from_request_context(prepared.request_context),
             spatial_service=self.spatial_service,
+            geometry_store=getattr(prepared.session, "geometry_store", None),
+            require_buffer_evidence=bool(prepared.request_context.get("compliance_mode", False)),
+            initial_retrieve_kb_calls=({prepared.turn_id: prior_kb_calls} if prior_kb_calls else None),
         )
         tool_execution = ToolExecutionCoordinator(tool_runtime)
         stage_policy = LLMStagePolicy(
@@ -652,37 +665,12 @@ class AgentRuntime:
                         )
 
     async def _execute_planning_graph(self, ctx: TurnExecutionContext) -> AgentRunResult:
-        planning_graph = build_planning_graph()
-        planning_context = PlanningGraphContext(
-            project_context=ctx.project_context,
-            decide=ctx.decide,
-            execute_tool=ctx.execute_tool,
-            should_continue=ctx.should_continue,
-            after_tool=ctx.after_tool,
-            handle_control=ctx.handle_control,
-            finalize_terminal=ctx.finalize_terminal,
-        )
         try:
-            planning_state = await planning_graph.ainvoke(
-                {
-                    "principal_id": ctx.request.principal_id,
-                    "session_id": ctx.session.session_id,
-                    "turn_id": ctx.turn_id,
-                    "trace_id": ctx.trace_id,
-                    "question": ctx.question,
-                },
-                context=planning_context,
-            )
+            return await run_agent_loop(ctx)
         except TimeoutError:
             return await ctx.build_resource_fuse_result()
         except ControllerOutputError as exc:
             return await ctx.build_model_output_failure_result(failure_stage="controller", error=str(exc))
-
-        if planning_context.terminal_result is not None:
-            return planning_context.terminal_result
-        raise RuntimeError(
-            f"LangGraph terminal was not finalized: {planning_state.get('publication_kind')!r}"
-        )
 
     async def stream(self, request: AgentRunRequest) -> AsyncIterator[AgentStreamFrame]:
         """Project observable events from the exact same ``run`` execution path."""
@@ -752,12 +740,18 @@ class AgentRuntime:
                         ),
                     )
 
-    @staticmethod
-    def _validate_decision_against_action_state(call: Any, action_state: Any) -> None:
+    @classmethod
+    def _validate_decision_against_action_state(cls, call: Any, action_state: Any) -> None:
         """Fail closed if a Controller result escapes the request-scoped action surface."""
         action = str(getattr(call, "action", "") or "").strip()
 
         if action == "tool_call":
+            parallel_decisions = tuple(getattr(call, "parallel_decisions", ()) or ())
+            if parallel_decisions:
+                for sub_call in parallel_decisions:
+                    cls._validate_decision_against_action_state(sub_call, action_state)
+                if not getattr(call, "tool", None):
+                    return
             name = str(getattr(call, "tool", "") or "").strip()
             if name not in action_state.available_capabilities:
                 raise ControllerOutputError(
@@ -859,9 +853,19 @@ class AgentRuntime:
         principal_id: str,
         event: AgentEvent,
     ) -> AgentEvent:
-        if hasattr(self.session_store, "append_event"):
-            return await self.session_store.append_event(principal_id, event)
-        return event
+        persisted = (
+            await self.session_store.append_event(principal_id, event)
+            if hasattr(self.session_store, "append_event")
+            else event
+        )
+        cancelled_turns = getattr(self, "_cancelled_turns", None)
+        if cancelled_turns is not None:
+            turn_key = (principal_id.strip(), event.session_id.strip(), event.turn_id)
+            if event.event_type == "run_cancel_requested":
+                cancelled_turns.add(turn_key)
+            elif event.event_type == "run_cancelled":
+                cancelled_turns.discard(turn_key)
+        return persisted
 
     async def _list_runtime_events(
         self,
@@ -879,6 +883,16 @@ class AgentRuntime:
         session_id: str,
         turn_id: str,
     ) -> bool:
+        turn_key = (principal_id.strip(), session_id.strip(), turn_id)
+        cancelled_turns = getattr(self, "_cancelled_turns", None)
+        if cancelled_turns and turn_key in cancelled_turns:
+            return True
+        if hasattr(self.session_store, "has_pending_cancellation"):
+            return await self.session_store.has_pending_cancellation(
+                principal_id,
+                session_id,
+                turn_id,
+            )
         events = await self._list_runtime_events(principal_id, session_id)
         requested_sequence = max(
             (

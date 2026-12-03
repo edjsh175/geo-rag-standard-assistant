@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import asyncio
-from dataclasses import fields, is_dataclass
+import copy
+from dataclasses import fields, is_dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 import json
@@ -26,11 +27,14 @@ from app.models.agent_context import (
 from app.services.agent.contracts import EvidenceItem
 from app.services.agent.events import AgentEvent
 from app.services.agent.evidence import EvidenceLedger
+from app.services.agent.geometry_store import GeometryRefStore
 from app.services.agent.session import AgentSession, PendingBrowserExecution
 from app.services.agent.tool_runtime import RetrievalRequestConstraints, ToolObservation
 from app.models.search_models import MetadataFilter, SpatialFilter
 
 logger = logging.getLogger(__name__)
+
+_GEOMETRY_STORE_CONTEXT_KEY = "__geometry_store__"
 
 
 class AgentStoreUnavailableError(RuntimeError):
@@ -86,7 +90,7 @@ def _pending_json_value(value: Any) -> Any:
 def _serialize_pending_observation(value: Any) -> dict[str, Any]:
     if not isinstance(value, ToolObservation):
         raise TypeError("pending observations must be ToolObservation instances")
-    return {
+    serialized: dict[str, Any] = {
         "__pending_type__": "ToolObservation",
         "tool_call_id": value.tool_call_id,
         "tool_name": value.tool_name,
@@ -94,6 +98,11 @@ def _serialize_pending_observation(value: Any) -> dict[str, Any]:
         "payload": _pending_json_value(value.payload),
         "is_terminal": value.is_terminal,
     }
+    if value.arguments:
+        serialized["arguments"] = _pending_json_value(dict(value.arguments))
+    if value.batch_id is not None:
+        serialized["batch_id"] = str(value.batch_id)
+    return serialized
 
 
 def _deserialize_pending_observation(value: Any) -> ToolObservation:
@@ -102,13 +111,43 @@ def _deserialize_pending_observation(value: Any) -> ToolObservation:
     payload = value.get("payload")
     if not isinstance(payload, Mapping):
         raise ValueError("pending execution observation payload is invalid")
+    raw_arguments = value.get("arguments")
+    arguments = dict(raw_arguments) if isinstance(raw_arguments, Mapping) else {}
+    raw_batch_id = value.get("batch_id")
+    batch_id = str(raw_batch_id) if raw_batch_id is not None else None
     return ToolObservation(
         tool_call_id=str(value["tool_call_id"]),
         tool_name=str(value["tool_name"]),
         status=str(value["status"]),
         payload=dict(payload),
         is_terminal=bool(value.get("is_terminal", False)),
+        arguments=arguments,
+        batch_id=batch_id,
     )
+
+
+def _pack_pending_request_context(pending: PendingBrowserExecution) -> dict[str, Any]:
+    request_context = dict(pending.request_context)
+    if pending.geometry_state:
+        request_context[_GEOMETRY_STORE_CONTEXT_KEY] = copy.deepcopy(dict(pending.geometry_state))
+    else:
+        request_context.pop(_GEOMETRY_STORE_CONTEXT_KEY, None)
+    return request_context
+
+
+def _unpack_pending_request_context(
+    raw_request_context: Any,
+    fallback_geometry_state: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    request_context = dict(raw_request_context) if isinstance(raw_request_context, Mapping) else {}
+    raw_geometry_state = request_context.pop(_GEOMETRY_STORE_CONTEXT_KEY, None)
+    if isinstance(raw_geometry_state, Mapping) and raw_geometry_state:
+        geometry_state = copy.deepcopy(dict(raw_geometry_state))
+    elif isinstance(fallback_geometry_state, Mapping) and fallback_geometry_state:
+        geometry_state = copy.deepcopy(dict(fallback_geometry_state))
+    else:
+        geometry_state = {}
+    return request_context, geometry_state
 
 
 def _serialize_retrieval_constraints(value: Any) -> dict[str, Any] | None:
@@ -316,6 +355,15 @@ class AgentStore(ABC):
     ) -> None:
         raise NotImplementedError
 
+    @abstractmethod
+    async def has_pending_cancellation(
+        self,
+        principal_id: str,
+        session_id: str,
+        turn_id: str,
+    ) -> bool:
+        raise NotImplementedError
+
 
 class InMemoryAgentStore(AgentStore):
     """In-memory agent store implementation for testing and development."""
@@ -407,7 +455,12 @@ class InMemoryAgentStore(AgentStore):
             self._evidence_activations[key] = session.evidence_ledger.export_working_by_turn()
             if session.pending_browser_execution:
                 expires_at = datetime.now(timezone.utc) + timedelta(seconds=3600)
-                self._pending[key] = (session.pending_browser_execution, expires_at)
+                packed_pending = replace(
+                    session.pending_browser_execution,
+                    request_context=_pack_pending_request_context(session.pending_browser_execution),
+                    geometry_state={},
+                )
+                self._pending[key] = (packed_pending, expires_at)
             else:
                 self._pending.pop(key, None)
 
@@ -654,8 +707,13 @@ class InMemoryAgentStore(AgentStore):
                         break
             if not normalized_session_id:
                 raise ValueError("pending execution requires session_id")
-            self._pending[(principal_id.strip(), normalized_session_id)] = (
+            packed_pending = replace(
                 pending,
+                request_context=_pack_pending_request_context(pending),
+                geometry_state={},
+            )
+            self._pending[(principal_id.strip(), normalized_session_id)] = (
+                packed_pending,
                 expires_at,
             )
 
@@ -673,7 +731,15 @@ class InMemoryAgentStore(AgentStore):
             if datetime.now(timezone.utc) > expires_at:
                 self._pending.pop(key, None)
                 return None
-            return pending
+            request_context, geometry_state = _unpack_pending_request_context(
+                pending.request_context,
+                pending.geometry_state,
+            )
+            return replace(
+                pending,
+                request_context=request_context,
+                geometry_state=geometry_state,
+            )
 
     async def claim_pending_execution(
         self,
@@ -697,7 +763,15 @@ class InMemoryAgentStore(AgentStore):
             if session is not None and session.pending_browser_execution is not None:
                 if session.pending_browser_execution.token == token:
                     session.pending_browser_execution = None
-            return pending
+            request_context, geometry_state = _unpack_pending_request_context(
+                pending.request_context,
+                pending.geometry_state,
+            )
+            return replace(
+                pending,
+                request_context=request_context,
+                geometry_state=geometry_state,
+            )
 
     async def clear_pending_execution(
         self,
@@ -707,6 +781,33 @@ class InMemoryAgentStore(AgentStore):
         async with self._lock:
             key = (principal_id.strip(), session_id.strip())
             self._pending.pop(key, None)
+
+    async def has_pending_cancellation(
+        self,
+        principal_id: str,
+        session_id: str,
+        turn_id: str,
+    ) -> bool:
+        async with self._lock:
+            key = (principal_id.strip(), session_id.strip())
+            events = self._events.get(key, ())
+            requested_sequence = max(
+                (
+                    ev.sequence
+                    for ev in events
+                    if ev.turn_id == turn_id and ev.event_type == "run_cancel_requested"
+                ),
+                default=0,
+            )
+            cancelled_sequence = max(
+                (
+                    ev.sequence
+                    for ev in events
+                    if ev.turn_id == turn_id and ev.event_type == "run_cancelled"
+                ),
+                default=0,
+            )
+            return requested_sequence > cancelled_sequence
 
 
 class PostgresAgentStore(AgentStore):
@@ -792,6 +893,9 @@ class PostgresAgentStore(AgentStore):
             principal,
             normalized_sess,
         )
+        geometry_store = GeometryRefStore.from_state(
+            pending.geometry_state if pending is not None else None
+        )
 
         return AgentSession(
             principal_id=principal,
@@ -801,6 +905,7 @@ class PostgresAgentStore(AgentStore):
             next_turn_number=next_turn,
             pending_browser_execution=pending,
             conversation_memory=conversation_memory,
+            geometry_store=geometry_store,
         )
 
     async def get_session(
@@ -844,6 +949,9 @@ class PostgresAgentStore(AgentStore):
             principal,
             normalized_sess,
         )
+        geometry_store = GeometryRefStore.from_state(
+            pending.geometry_state if pending is not None else None
+        )
 
         return AgentSession(
             principal_id=principal,
@@ -853,6 +961,7 @@ class PostgresAgentStore(AgentStore):
             next_turn_number=next_turn,
             pending_browser_execution=pending,
             conversation_memory=conversation_memory,
+            geometry_store=geometry_store,
         )
 
     async def save_session(self, session: AgentSession) -> None:
@@ -1793,7 +1902,7 @@ class PostgresAgentStore(AgentStore):
                     "observations": _pending_json_dumps(
                         [_serialize_pending_observation(item) for item in pending.observations]
                     ),
-                    "request_context": _pending_json_dumps(dict(pending.request_context)),
+                    "request_context": _pending_json_dumps(_pack_pending_request_context(pending)),
                     "reviewer_enabled": pending.reviewer_enabled,
                     "thinking": pending.thinking,
                     "max_steps": pending.max_steps,
@@ -1855,6 +1964,10 @@ class PostgresAgentStore(AgentStore):
             logger.warning("Ignoring invalid persisted browser continuation for session %s: %s", session_id, exc)
             return None
 
+        request_context, geometry_state = _unpack_pending_request_context(
+            _json_loads(row["request_context"])
+        )
+
         return PendingBrowserExecution(
             token=row["token"],
             session_id=row.get("session_id") or session_id.strip(),
@@ -1864,7 +1977,7 @@ class PostgresAgentStore(AgentStore):
             tool_call_id=row["tool_call_id"],
             tool_name=row["tool_name"],
             observations=observations,
-            request_context=_json_loads(row["request_context"]) or {},
+            request_context=request_context,
             reviewer_enabled=bool(row["reviewer_enabled"]),
             thinking=bool(row["thinking"]),
             max_steps=int(row["max_steps"]),
@@ -1872,6 +1985,7 @@ class PostgresAgentStore(AgentStore):
             max_elapsed_seconds=float(row["max_elapsed_seconds"]),
             retrieval_constraints=retrieval_constraints,
             main_model_name=row["main_model_name"],
+            geometry_state=geometry_state,
         )
 
     async def claim_pending_execution(
@@ -1934,3 +2048,43 @@ class PostgresAgentStore(AgentStore):
                 sql,
                 {"principal_id": principal_id.strip(), "session_id": session_id.strip()},
             )
+
+    async def has_pending_cancellation(
+        self,
+        principal_id: str,
+        session_id: str,
+        turn_id: str,
+    ) -> bool:
+        if not self._is_postgres_available:
+            return await self._fallback_store().has_pending_cancellation(
+                principal_id,
+                session_id,
+                turn_id,
+            )
+
+        async with self._manager.get_postgres_session() as db_session:
+            sql = text(
+                """
+                SELECT
+                    COALESCE(MAX(sequence) FILTER (WHERE event_type = 'run_cancel_requested'), 0) AS requested_seq,
+                    COALESCE(MAX(sequence) FILTER (WHERE event_type = 'run_cancelled'), 0) AS cancelled_seq
+                FROM geoai_agent_events
+                WHERE principal_id = :principal_id
+                  AND session_id = :session_id
+                  AND turn_id = :turn_id
+                  AND event_type IN ('run_cancel_requested', 'run_cancelled')
+                """
+            )
+            res = await db_session.execute(
+                sql,
+                {
+                    "principal_id": principal_id.strip(),
+                    "session_id": session_id.strip(),
+                    "turn_id": turn_id,
+                },
+            )
+            row = res.mappings().first()
+
+        if not row:
+            return False
+        return int(row.get("requested_seq") or 0) > int(row.get("cancelled_seq") or 0)
