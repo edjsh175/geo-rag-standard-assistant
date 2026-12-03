@@ -11,6 +11,9 @@ const VIEWPORT_EDGE_GAP = 24;
 const MAP_FIT_GUTTER = 40;
 const PANEL_TO_MAP_GAP = 40;
 
+export const COMPLIANCE_PANEL_WIDTH = 360;
+export const COMPLIANCE_PANEL_GAP = 16;
+
 const clamp = (value: number, min: number, max: number) =>
   Math.min(max, Math.max(min, value));
 
@@ -26,12 +29,15 @@ export const getChatPanelWidth = (
 
 export const getMapFitPadding = (
   mode: MapLayoutMode,
-  viewportWidth = typeof window === 'undefined' ? 1920 : window.innerWidth
+  viewportWidth = typeof window === 'undefined' ? 1920 : window.innerWidth,
+  extraRightWidth = 0
 ): MapPadding => {
   const panelWidth = getChatPanelWidth(mode, viewportWidth);
-  const right = panelWidth + VIEWPORT_EDGE_GAP + PANEL_TO_MAP_GAP;
+  const safeExtraRight = Math.max(0, Number.isFinite(extraRightWidth) ? extraRightWidth : 0);
+  const maxRight = Math.max(MAP_FIT_GUTTER, viewportWidth - MAP_FIT_GUTTER * 3);
+  const right = Math.min(maxRight, panelWidth + VIEWPORT_EDGE_GAP + PANEL_TO_MAP_GAP + safeExtraRight);
 
-  return [MAP_FIT_GUTTER, right, MAP_FIT_GUTTER, MAP_FIT_GUTTER];
+  return [MAP_FIT_GUTTER, Math.round(right), MAP_FIT_GUTTER, MAP_FIT_GUTTER];
 };
 
 export const expandBoundsForPadding = (

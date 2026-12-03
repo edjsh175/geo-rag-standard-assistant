@@ -46,6 +46,12 @@ class GroundingReviewer:
         model_name: str | None = None,
         audit_context: Mapping[str, Any] | None = None,
     ) -> ReviewResult:
+        expected_unit_ids = tuple(unit.unit_id for unit in answer.units)
+        allowed_citations = tuple(item.citation_id for item in snapshot.items)
+        response_schema = self._output_schema(
+            expected_unit_ids=expected_unit_ids,
+            allowed_citations=allowed_citations,
+        )
         evidence_text = "\n\n".join(
             (
                 f"[{item.citation_id}] "
@@ -55,41 +61,56 @@ class GroundingReviewer:
             for item in snapshot.items
         )
         messages = (
-                {
-                    "role": "system",
-                    "content": (
-                        "Validate every answer unit against the provided Frozen Evidence. "
-                        "Return JSON with verdict and findings. Each finding must reference "
-                        "exactly one unit_id and every answer unit must appear exactly once. Do not plan "
-                        "retrieval and do not add external knowledge."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": (
-                        f"Question:\n{question}\n\nAnswer Units:\n"
-                        f"{json.dumps([{'unit_id': unit.unit_id, 'text': unit.text, 'citations': list(unit.citations)} for unit in answer.units], ensure_ascii=False)}\n\n"
-                        f"Frozen Evidence:\n{evidence_text}"
-                    ),
-                },
+            {
+                "role": "system",
+                "content": (
+                    "Validate every answer unit against the provided Frozen Evidence. "
+                    "Return only JSON that satisfies the Output JSON Schema below.\n"
+                    "Rules:\n"
+                    "- verdict must be one of \"SUPPORTED\", \"UNSUPPORTED\", or \"OVERSTATED\".\n"
+                    "- findings must contain one entry for every unit_id in Answer Units, with unit_id, status (\"SUPPORTED\" | \"UNSUPPORTED\" | \"OVERSTATED\"), and citations.\n"
+                    "- When status is \"SUPPORTED\", citations must exactly match that unit's citations in Answer Units.\n"
+                    "- Both KB_FACT (norm/standard clauses) and SPATIAL_FACT (PostGIS spatial computation facts) can support business/spatial claims; EXECUTION_RECEIPT alone cannot solely support a business knowledge claim.\n"
+                    "- Do not plan retrieval and do not add external knowledge.\n\n"
+                    f"Output JSON Schema:\n{json.dumps(response_schema, ensure_ascii=False, sort_keys=True)}"
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Question:\n{question}\n\nAnswer Units:\n"
+                    f"{json.dumps([{'unit_id': unit.unit_id, 'text': unit.text, 'citations': list(unit.citations)} for unit in answer.units], ensure_ascii=False)}\n\n"
+                    f"Frozen Evidence:\n{evidence_text}"
+                ),
+            },
         )
         execution = stage_policy.for_stage("reviewer")
         call_id = str(uuid4())
         deadline_at = monotonic() + execution.timeout_seconds
-        expected_unit_ids = tuple(unit.unit_id for unit in answer.units)
-        allowed_citations = tuple(item.citation_id for item in snapshot.items)
-        response_schema = self._output_schema(
-            expected_unit_ids=expected_unit_ids,
-            allowed_citations=allowed_citations,
-        )
+        protocol_errors: list[str] = []
 
         async def generate_candidate(attempt):
             remaining = deadline_at - monotonic()
             if remaining <= 0:
                 raise TimeoutError("reviewer model call deadline exceeded")
+            attempt_messages = messages
+            if attempt.clean_retry and protocol_errors:
+                last_err = protocol_errors[-1]
+                attempt_messages = (
+                    *messages,
+                    {
+                        "role": "user",
+                        "content": (
+                            "Protocol Correction Required:\n"
+                            f"Your previous response violated the reviewer contract: {last_err}.\n"
+                            "Return ONLY valid JSON matching the Output JSON Schema, covering every unit_id "
+                            "with valid status (\"SUPPORTED\", \"UNSUPPORTED\", or \"OVERSTATED\") and valid citations."
+                        ),
+                    },
+                )
             request = ModelRequest(
                 stage="reviewer",
-                messages=messages,
+                messages=attempt_messages,
                 request_reasoning=(
                     stage_policy.for_stage("reviewer").request_reasoning
                     if attempt.request_reasoning is None
@@ -108,15 +129,22 @@ class GroundingReviewer:
             )
             return (await self.model_client.complete(request)).content
 
-        try:
-            return await execute_structured_candidate(
-                generate=generate_candidate,
-                validate=lambda content: self._parse(
+        def validate_candidate(content: str | None) -> ReviewResult:
+            try:
+                return self._parse(
                     content,
                     snapshot=snapshot,
                     expected_unit_ids=expected_unit_ids,
                     answer=answer,
-                ),
+                )
+            except ValueError as exc:
+                protocol_errors.append(str(exc))
+                raise
+
+        try:
+            return await execute_structured_candidate(
+                generate=generate_candidate,
+                validate=validate_candidate,
             )
         except StructuredCandidateProtocolError as exc:
             raise ValueError("reviewer returned invalid structured output") from exc
@@ -191,6 +219,7 @@ class GroundingReviewer:
         answer_units = {unit.unit_id: unit for unit in answer.units}
         findings: list[ReviewFinding] = []
         seen_unit_ids: set[str] = set()
+        downgraded = False
         for raw in raw_findings:
             if not isinstance(raw, dict):
                 raise ValueError("reviewer returned invalid structured output")
@@ -210,26 +239,21 @@ class GroundingReviewer:
             normalized_status = status.strip().upper()
             if normalized_status not in {"SUPPORTED", "UNSUPPORTED", "OVERSTATED"}:
                 raise ValueError("reviewer returned invalid finding status")
-            if normalized_status == "SUPPORTED" and not citations:
-                raise ValueError("supported review finding requires citations")
             if normalized_status == "SUPPORTED":
                 answer_unit = answer_units[unit_id]
-                if set(citations) != set(answer_unit.citations):
-                    raise ValueError(
-                        "supported review finding must preserve answer unit citation binding"
-                    )
-                if (
+                receipt_only = (
                     answer.kind == "knowledge_answer"
-                    and citations
+                    and bool(citations)
                     and all(
                         evidence_by_citation[citation].evidence_class
                         == "EXECUTION_RECEIPT"
                         for citation in citations
                     )
-                ):
-                    raise ValueError(
-                        "execution receipts cannot solely support a business knowledge claim"
-                    )
+                )
+                citation_mismatch = (not citations) or (set(citations) != set(answer_unit.citations))
+                if receipt_only or citation_mismatch:
+                    normalized_status = "UNSUPPORTED"
+                    downgraded = True
             seen_unit_ids.add(unit_id)
             findings.append(
                 ReviewFinding(
@@ -241,12 +265,15 @@ class GroundingReviewer:
         if seen_unit_ids != set(expected_unit_ids):
             raise ValueError("reviewer must cover every answer unit exactly once")
         finding_statuses = {finding.status for finding in findings}
-        if normalized_verdict == "SUPPORTED" and finding_statuses != {"SUPPORTED"}:
-            raise ValueError("supported verdict conflicts with review findings")
-        if normalized_verdict == "UNSUPPORTED" and "UNSUPPORTED" not in finding_statuses:
-            raise ValueError("unsupported verdict conflicts with review findings")
-        if normalized_verdict == "OVERSTATED" and "OVERSTATED" not in finding_statuses:
-            raise ValueError("overstated verdict conflicts with review findings")
+        if downgraded:
+            normalized_verdict = "needs_repair"
+        elif normalized_verdict == "SUPPORTED" and finding_statuses != {"SUPPORTED"}:
+            normalized_verdict = "needs_repair"
+        elif normalized_verdict in {"UNSUPPORTED", "OVERSTATED"} and normalized_verdict not in finding_statuses:
+            if finding_statuses != {"SUPPORTED"}:
+                normalized_verdict = "needs_repair"
+            else:
+                raise ValueError(f"{normalized_verdict.lower()} verdict conflicts with review findings")
         return ReviewResult(verdict=normalized_verdict, findings=tuple(findings))
 
 
@@ -261,23 +288,37 @@ def build_answer_repair_scope(
     immutable_units: list[str] = []
     editable_units: list[dict[str, Any]] = []
     all_snapshot_citations = {item.citation_id for item in snapshot.items}
+    non_receipt_citations = [
+        item.citation_id
+        for item in snapshot.items
+        if getattr(item, "evidence_class", "KB_FACT") != "EXECUTION_RECEIPT"
+    ]
+    non_receipt_set = set(non_receipt_citations)
 
     for unit in answer.units:
         finding = findings_by_unit.get(unit.unit_id)
         if finding and finding.status == "SUPPORTED":
             immutable_units.append(unit.unit_id)
         else:
-            # Tighten to finding-linked / unit-linked evidence within the frozen snapshot
             finding_citations = tuple(getattr(finding, "citations", ())) if finding else ()
-            linked_citations = [
-                c for c in dict.fromkeys((*finding_citations, *unit.citations))
-                if c in all_snapshot_citations
-            ]
-            unit_allowed_evidence = (
-                linked_citations
-                if linked_citations
-                else [item.citation_id for item in snapshot.items]
-            )
+            if non_receipt_citations:
+                linked_non_receipt = [
+                    c for c in dict.fromkeys((*finding_citations, *unit.citations))
+                    if c in non_receipt_set
+                ]
+                unit_allowed_evidence = list(
+                    dict.fromkeys((*linked_non_receipt, *non_receipt_citations))
+                )
+            else:
+                linked_citations = [
+                    c for c in dict.fromkeys((*finding_citations, *unit.citations))
+                    if c in all_snapshot_citations
+                ]
+                unit_allowed_evidence = (
+                    linked_citations
+                    if linked_citations
+                    else [item.citation_id for item in snapshot.items]
+                )
 
             editable_units.append({
                 "unit_id": unit.unit_id,

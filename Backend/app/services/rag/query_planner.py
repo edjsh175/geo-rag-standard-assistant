@@ -2,25 +2,16 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from typing import Mapping
 
 from app.services.rag.contracts import RetrievalQuery
-
-
-STANDARD_CODE_QUERY_PATTERN = re.compile(
-    r"""
-    (?P<code>
-        [A-Z]{1,6}\d{0,4}
-        (?:\s*[/_]\s*[A-Z])?
-        (?:\s*[-_/]?\s*\d+(?:\.\d+)*)+
-        \s*[-—]\s*\d{4}
-    )
-    """,
-    re.VERBOSE,
+from app.services.rag.text_utils import (
+    COMPACT_STANDARD_CODE_PATTERN,
+    STANDARD_CODE_QUERY_PATTERN,
+    extract_standard_code,
 )
-COMPACT_STANDARD_CODE_PATTERN = re.compile(r"^[A-Z]{2,10}\d{6,}$")
+
 COMPARATIVE_TERMS = ("区别", "对比", "不同", "差异", "相比", "哪一个", "还是", "比较")
 
 
@@ -50,12 +41,7 @@ class RetrievalChannelPlanner:
         top_k = max(1, query.top_k)
 
         # 1. Standard code detection
-        upper_text = text.upper()
-        is_standard_code = bool(STANDARD_CODE_QUERY_PATTERN.search(upper_text))
-        if not is_standard_code:
-            compact = re.sub(r"[^0-9A-Z]+", "", upper_text)
-            if COMPACT_STANDARD_CODE_PATTERN.fullmatch(compact) and compact[-4:].isdigit():
-                is_standard_code = True
+        is_standard_code = bool(extract_standard_code(text))
 
         if is_standard_code:
             return RetrievalPlan(

@@ -1,9 +1,10 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { motion } from 'motion/react';
-import { Bot, Sparkles, Send, Mic, X, Download, FileText, Paperclip, ShieldCheck } from 'lucide-react';
+import { Bot, Send, Mic, X, FileText, Paperclip, ShieldCheck, AlertCircle } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { glassLightStyle } from '../lib/glass';
 import { ChatMessage as ChatMessageType, Citation, Document } from '../types';
+import type { AvailableVectorFile } from '../gis/contracts';
 import LoadingIndicator from './LoadingIndicator';
 import AnswerMarkdown from './AnswerMarkdown';
 import { useAutoScroll } from '../hooks/useAutoScroll';
@@ -22,6 +23,7 @@ export interface ChatProps {
   onInputChange: (value: string) => void;
   onCitationClick?: (documentId: string) => Promise<void>;
   onVectorFilesSelected?: (files: File[]) => Promise<string>;
+  availableFiles?: AvailableVectorFile[];
   reviewerEnabled: boolean;
   onReviewerEnabledChange: (enabled: boolean) => void;
   sessions?: AgentSessionSummary[];
@@ -50,6 +52,7 @@ const Chat: React.FC<ChatProps> = ({
   onInputChange,
   onCitationClick,
   onVectorFilesSelected,
+  availableFiles = [],
   reviewerEnabled,
   onReviewerEnabledChange,
   sessions = [],
@@ -71,6 +74,7 @@ const Chat: React.FC<ChatProps> = ({
   const vectorFileInputRef = useRef<HTMLInputElement>(null);
   const chatContainerRef = useRef<HTMLDivElement>(null);
   const processDisclosureRef = useRef(new Map<string, boolean>());
+  const [vectorUploadError, setVectorUploadError] = useState<string | null>(null);
   const processKey = (turn: AgentTurnViewModel) => turn.turnId ? `${turn.sessionId || 'active'}:${turn.turnId}` : 'active';
 
   const { scrollToBottom, lockAutoScroll, unlockAutoScroll, isAutoScrollLocked } =
@@ -123,10 +127,21 @@ const Chat: React.FC<ChatProps> = ({
     const files = Array.from(event.target.files ?? []);
     event.target.value = '';
     if (!files.length || !onVectorFilesSelected) return;
-    const datasetName = await onVectorFilesSelected(files);
-    onInputChange(`导入数据集 ${datasetName}`);
-    requestAnimationFrame(() => inputRef.current?.focus());
-  }, [onInputChange, onVectorFilesSelected]);
+    setVectorUploadError(null);
+    try {
+      const datasetName = await onVectorFilesSelected(files);
+      if (!inputValue.trim()) {
+        onInputChange(`导入数据集 ${datasetName}`);
+      }
+      requestAnimationFrame(() => inputRef.current?.focus());
+    } catch (error) {
+      setVectorUploadError(
+        error instanceof Error && error.message.trim()
+          ? error.message
+          : '矢量文件格式无效，请检查后重试'
+      );
+    }
+  }, [inputValue, onInputChange, onVectorFilesSelected]);
 
   return (
     <div
@@ -135,22 +150,19 @@ const Chat: React.FC<ChatProps> = ({
     >
       {/* ── Header ── */}
       <div
-        className="relative z-[100] px-5 py-3.5 flex items-center justify-between shrink-0 overflow-visible glass-light"
-        style={{ ...glassLightStyle, borderBottom: '0.5px solid var(--color-outline)' }}
+        className="relative z-[100] px-4 py-3 flex items-center justify-between shrink-0 overflow-visible glass-light border-b border-outline"
+        style={glassLightStyle}
       >
         <div className="flex items-center gap-3">
           {/* AI Avatar */}
-          <div
-            className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
-            style={{ background: 'rgba(240,112,64,0.12)', border: '0.5px solid rgba(240,112,64,0.28)', boxShadow: '0 0 12px rgba(240,112,64,0.15)' }}
-          >
-            <Bot className="w-4 h-4" style={{ color: '#f07040' }} />
+          <div className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 bg-surface-container border border-outline">
+            <Bot className="w-4 h-4 text-primary-container" strokeWidth={1.5} />
           </div>
           <div>
-            <h2 className="text-[15px] font-semibold tracking-wide font-headline text-on-background">{title}</h2>
+            <h2 className="text-sm font-medium font-headline text-on-background">{title}</h2>
             <div className="flex items-center gap-1.5 mt-0.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse-soft" style={{ boxShadow: '0 0 5px rgba(16,185,129,0.7)' }} />
-              <p className="text-[11.5px] font-medium text-emerald-500/80">{status}</p>
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+              <p className="text-xs text-on-background/60">{status}</p>
             </div>
           </div>
         </div>
@@ -174,8 +186,7 @@ const Chat: React.FC<ChatProps> = ({
       <div
         ref={chatContainerRef}
         onScroll={handleScroll}
-        className="flex-1 min-h-0 overflow-y-auto no-scrollbar"
-        style={{ padding: '20px 16px', display: 'flex', flexDirection: 'column', gap: '20px' }}
+        className="flex-1 min-h-0 overflow-y-auto no-scrollbar p-4 flex flex-col gap-4"
       >
         {messages.map(msg => (
           <ChatMessage key={msg.id} message={msg} onCitationClick={handleCitationClick}
@@ -185,29 +196,25 @@ const Chat: React.FC<ChatProps> = ({
         ))}
 
         {isLoading && (
-          <div className="flex min-w-0 max-w-full gap-3 items-start" style={{ marginRight: '24px' }}>
-            <div
-              className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5"
-              style={{ background: 'rgba(240,112,64,0.10)', border: '0.5px solid rgba(240,112,64,0.25)', boxShadow: '0 0 10px rgba(240,112,64,0.12)' }}
-            >
-              <Sparkles className="w-3.5 h-3.5 animate-pulse-soft" style={{ color: '#f07040' }} />
+          <div className="flex min-w-0 max-w-full gap-3 items-start mr-6">
+            <div className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5 bg-surface-container border border-outline">
+              <Bot className="w-4 h-4 text-primary-container" strokeWidth={1.5} />
             </div>
             <div className="min-w-0 flex-1 space-y-3">
               {activeTurn && <AgentProcess turn={activeTurn}
                 defaultExpanded={processDisclosureRef.current.get(processKey(activeTurn))}
                 onExpandedChange={(expanded) => processDisclosureRef.current.set(processKey(activeTurn), expanded)}
               />}
-              <div
-                className="rounded-2xl rounded-tl-xs p-4 text-sm bg-surface-container-low/80 backdrop-blur-md border border-outline border-l-2 border-l-primary-container shadow-xs"
-              >
-                <LoadingIndicator text="GeoAI 正在检索空间规划标准..." />
+              <div className="rounded-xl p-4 text-sm bg-surface-container-low border border-outline border-l-2 border-l-primary-container">
+                <LoadingIndicator text="GeoAI 正在检索空间规划标准" />
               </div>
               {onStopGeneration && (
                 <button
+                  type="button"
                   onClick={onStopGeneration}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12.5px] font-medium transition-all bg-red-500/10 hover:bg-red-500/15 text-red-600 dark:text-red-400 border border-red-500/25 cursor-pointer"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors bg-red-500/10 hover:bg-red-500/15 text-red-600 dark:text-red-400 border border-red-500/25 cursor-pointer"
                 >
-                  <X className="w-3 h-3" /> 停止生成
+                  <X className="w-3.5 h-3.5" strokeWidth={1.5} /> 停止生成
                 </button>
               )}
             </div>
@@ -217,9 +224,50 @@ const Chat: React.FC<ChatProps> = ({
 
       {/* ── Input Area ── */}
       <div
-        className="shrink-0 px-4 pb-4 pt-3 glass-light"
-        style={{ ...glassLightStyle, borderTop: '0.5px solid var(--color-outline)' }}
+        className="shrink-0 p-4 glass-light border-t border-outline"
+        style={glassLightStyle}
       >
+        {vectorUploadError && (
+          <div
+            role="alert"
+            className="mb-2.5 flex items-start justify-between gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.5} />
+              <span className="break-words">{vectorUploadError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setVectorUploadError(null)}
+              aria-label="关闭矢量上传错误提示"
+              className="shrink-0 rounded p-0.5 hover:bg-red-500/15 transition-colors cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" strokeWidth={1.5} />
+            </button>
+          </div>
+        )}
+
+        {availableFiles.length > 0 && (
+          <div
+            aria-label="已登记矢量数据集"
+            className="mb-2.5 flex flex-wrap items-center gap-1.5"
+          >
+            {availableFiles.map((file) => (
+              <span
+                key={file.file_ref}
+                title={`${file.name} (${file.format === 'geojson' ? 'GeoJSON' : 'Shapefile'}) · ${file.file_ref}`}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-outline bg-surface-container px-2 py-1 text-xs text-on-background/80 max-w-full"
+              >
+                <Paperclip className="w-3 h-3 text-primary-container shrink-0" strokeWidth={1.5} />
+                <span className="truncate max-w-[160px] font-medium">{file.name}</span>
+                <span className="rounded bg-primary-container/12 px-1 py-0.2 text-[10px] font-mono uppercase text-primary-container shrink-0">
+                  {file.format === 'geojson' ? 'GeoJSON' : 'SHP'}
+                </span>
+              </span>
+            ))}
+          </div>
+        )}
+
         {/* Input */}
         <div className="relative">
           <input
@@ -235,13 +283,9 @@ const Chat: React.FC<ChatProps> = ({
             value={inputValue}
             onChange={e => onInputChange(e.target.value)}
             onKeyDown={handleKeyDown}
-            className="w-full rounded-xl py-3 pl-11 pr-20 text-[15px] transition-all outline-none bg-surface-variant/40 border border-outline text-on-background"
-            style={{
-              caretColor: '#f07040',
-            }}
-            onFocus={e => { e.currentTarget.style.border = '0.5px solid rgba(240,112,64,0.35)'; e.currentTarget.style.boxShadow = '0 0 0 3px rgba(240,112,64,0.07)'; }}
-            onBlur={e => { e.currentTarget.style.border = 'var(--color-outline)'; e.currentTarget.style.boxShadow = 'none'; }}
-            placeholder="输入规划指令或搜索关键词..."
+            className="w-full rounded-xl py-3 pl-11 pr-20 text-sm transition-colors outline-none bg-surface-variant/50 border border-outline text-on-background placeholder:text-on-background/40 focus:border-primary-container/50 focus:ring-2 focus:ring-primary-container/15"
+            style={{ caretColor: '#f07040' }}
+            placeholder="输入规划问题或空间指令"
             type="text"
             disabled={disabled}
           />
@@ -250,34 +294,47 @@ const Chat: React.FC<ChatProps> = ({
               type="button"
               onClick={() => vectorFileInputRef.current?.click()}
               disabled={disabled || isLoading}
-              className="absolute left-2 top-1/2 -translate-y-1/2 w-7 h-7 flex items-center justify-center rounded-lg transition-all text-on-background/40 hover:text-primary-container disabled:opacity-40"
+              className="absolute left-2 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center rounded-lg transition-colors text-on-background/45 hover:text-primary-container disabled:opacity-40 cursor-pointer"
               title="登记 SHP / GeoJSON 到浏览器地图运行时"
+              aria-label="上传矢量文件"
             >
-              <Paperclip className="w-3.5 h-3.5" />
+              <Paperclip className="w-4 h-4" strokeWidth={1.5} />
             </button>
           )}
-          <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
-            <button className="w-6 h-6 flex items-center justify-center rounded-lg transition-all" style={{ color: 'rgba(255,255,255,0.25)' }} onMouseEnter={e => { e.currentTarget.style.color = 'rgba(240,112,64,0.7)'; }} onMouseLeave={e => { e.currentTarget.style.color = 'rgba(255,255,255,0.25)'; }}>
-              <Mic className="w-3.5 h-3.5" />
+          <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
+            <button
+              type="button"
+              disabled
+              aria-disabled="true"
+              aria-label="语音输入（演示预留功能）"
+              title="演示预留功能"
+              className="w-7 h-7 flex items-center justify-center rounded-lg text-on-background/30 opacity-50 cursor-not-allowed"
+            >
+              <Mic className="w-4 h-4" strokeWidth={1.5} />
             </button>
             <motion.button
+              type="button"
+              aria-label="发送消息"
               onClick={handleSend}
               disabled={disabled || isLoading || !inputValue.trim()}
-              whileHover={{ scale: 1.05 }}
-              whileTap={{ scale: 0.93 }}
-              className="w-7 h-7 rounded-lg flex items-center justify-center transition-all"
-              style={{ background: inputValue.trim() ? '#f07040' : 'rgba(240,112,64,0.12)', boxShadow: inputValue.trim() ? '0 0 12px rgba(240,112,64,0.4)' : 'none' }}
+              whileTap={{ scale: 0.97 }}
+              className={cn(
+                'w-8 h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer disabled:cursor-not-allowed',
+                inputValue.trim()
+                  ? 'bg-primary-container text-on-primary-fixed hover:brightness-105'
+                  : 'bg-primary-container/12 text-primary-container/45'
+              )}
             >
-              <Send className="w-3.5 h-3.5" style={{ color: inputValue.trim() ? '#1a0a00' : 'rgba(240,112,64,0.4)' }} />
+              <Send className="w-4 h-4" strokeWidth={1.5} />
             </motion.button>
           </div>
         </div>
 
-        <div className="mt-2.5 flex items-center justify-between gap-3">
+        <div className="mt-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
-            <ShieldCheck className="w-3.5 h-3.5 text-on-background/45" />
-            <span className="text-[12px] text-on-background/55">证据审查 Reviewer</span>
-            <span className="text-[10.5px] text-on-background/35">仅审查知识答案</span>
+            <ShieldCheck className="w-4 h-4 text-on-background/50 shrink-0" strokeWidth={1.5} />
+            <span className="text-xs text-on-background/65">证据审查 Reviewer</span>
+            <span className="text-xs text-on-background/40">仅审查知识答案</span>
           </div>
           <button
             type="button"
@@ -286,15 +343,20 @@ const Chat: React.FC<ChatProps> = ({
             aria-label="证据审查 Reviewer"
             onClick={() => onReviewerEnabledChange(!reviewerEnabled)}
             disabled={disabled || isLoading}
-            className="relative h-5 w-9 shrink-0 rounded-full border border-outline transition-all disabled:opacity-40"
-            style={{ background: reviewerEnabled ? 'rgba(240,112,64,0.32)' : 'rgba(255,255,255,0.06)' }}
+            className={cn(
+              'relative h-5 w-9 shrink-0 rounded-full border transition-colors disabled:opacity-40 cursor-pointer',
+              reviewerEnabled
+                ? 'bg-primary-container/25 border-primary-container/40'
+                : 'bg-on-background/10 border-outline'
+            )}
           >
             <span
-              className="absolute top-0.5 h-3.5 w-3.5 rounded-full transition-all"
-              style={{
-                left: reviewerEnabled ? '18px' : '2px',
-                background: reviewerEnabled ? '#f07040' : 'rgba(255,255,255,0.45)',
-              }}
+              className={cn(
+                'absolute top-0.5 left-0 h-3.5 w-3.5 rounded-full transition-transform duration-150 ease-[cubic-bezier(0.22,1,0.36,1)]',
+                reviewerEnabled
+                  ? 'translate-x-[18px] bg-primary-container'
+                  : 'translate-x-[2px] bg-on-background/45'
+              )}
             />
           </button>
         </div>
@@ -303,9 +365,10 @@ const Chat: React.FC<ChatProps> = ({
         <div className="mt-3 flex gap-2 overflow-x-auto no-scrollbar">
           {displayQuickTags.map(tag => (
             <button
+              type="button"
               key={tag}
               onClick={() => onInputChange(tag.replace(/^#/, ''))}
-              className="shrink-0 px-2.5 py-1 rounded-full text-[12.5px] font-medium transition-all whitespace-nowrap bg-primary-container/[0.07] border border-primary-container/[0.18] text-primary-container/80 hover:bg-primary-container/[0.14] hover:text-primary-container"
+              className="shrink-0 px-2.5 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap bg-surface-container border border-outline text-on-background/70 hover:text-on-background hover:border-primary-container/35 cursor-pointer"
             >{tag}</button>
           ))}
         </div>
@@ -328,25 +391,17 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, onCitationClick, pro
     <div
       className={cn(
         'flex min-w-0 max-w-full transition-opacity duration-200',
-        isUser ? 'justify-end' : 'gap-3 items-start'
+        isUser ? 'justify-end ml-9' : 'gap-3 items-start mr-6'
       )}
-      style={isUser ? { marginLeft: '36px' } : { marginRight: '24px' }}
     >
       {/* AI avatar */}
       {!isUser && (
-        <div
-          className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5"
-          style={{
-            background: 'rgba(240,112,64,0.10)',
-            border: '0.5px solid rgba(240,112,64,0.25)',
-            boxShadow: '0 0 10px rgba(240,112,64,0.12)',
-          }}
-        >
-          <Sparkles className="w-3.5 h-3.5" style={{ color: '#f07040' }} />
+        <div className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5 bg-surface-container border border-outline">
+          <Bot className="w-4 h-4 text-on-background/60" strokeWidth={1.5} />
         </div>
       )}
 
-      <div className="min-w-0 flex-1 space-y-3">
+      <div className="min-w-0 flex-1 space-y-2.5">
         {/* Agent Process Timeline */}
         {!isUser && message.metadata?.agent_turn && (
           <AgentProcess
@@ -359,16 +414,11 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, onCitationClick, pro
         {/* Bubble */}
         <div
           className={cn(
-            "max-w-full overflow-hidden text-[15px] leading-[1.75] p-4 border break-words transition-all duration-200",
+            'max-w-full overflow-hidden text-sm leading-relaxed p-4 border break-words transition-colors',
             isUser
-              ? "rounded-2xl rounded-tr-xs bg-primary-container/[0.12] dark:bg-primary-container/[0.10] border-primary-container/25 text-on-background shadow-xs"
-              : "rounded-2xl rounded-tl-xs bg-surface-container-low/80 backdrop-blur-md border-outline border-l-2 border-l-primary-container text-on-background/90 shadow-xs"
+              ? 'rounded-xl bg-primary-container/10 border-primary-container/25 text-on-background'
+              : 'rounded-xl bg-surface-container-low border-outline text-on-background/90'
           )}
-          style={{
-            boxShadow: isUser
-              ? '0 2px 10px rgba(240,112,64,0.06)'
-              : '0 2px 12px rgba(0,0,0,0.04)',
-          }}
         >
           {!isUser ? (
             <AnswerMarkdown key={message.id} content={message.content} />
@@ -379,12 +429,10 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, onCitationClick, pro
 
         {/* Timestamp */}
         <p
-          className="text-[11.5px] font-mono mt-1 opacity-45 px-1"
-          style={{
-            color: 'var(--color-on-background)',
-            textAlign: isUser ? 'right' : 'left',
-            letterSpacing: '0.04em',
-          }}
+          className={cn(
+            'text-xs font-mono tabular-nums mt-1 text-on-background/45 px-1',
+            isUser ? 'text-right' : 'text-left'
+          )}
         >
           {new Date(message.timestamp).toLocaleTimeString('zh-CN', {
             hour: '2-digit',
@@ -395,33 +443,31 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, onCitationClick, pro
         {/* Citations */}
         {message.metadata?.citations && message.metadata.citations.length > 0 && (
           <div className="space-y-2 mt-2 pt-1">
-            <div className="flex items-center gap-1.5 px-0.5 text-[11px] font-semibold text-on-background/45 uppercase tracking-wider">
-              <FileText className="w-3.5 h-3.5 text-primary-container" />
+            <div className="flex items-center gap-1.5 px-0.5 text-xs font-medium text-on-background/55">
+              <FileText className="w-4 h-4 text-on-background/55" strokeWidth={1.5} />
               <span>参考资料与溯源</span>
             </div>
             {message.metadata.citations.map((citation, idx) => (
-              <motion.div
+              <div
                 key={idx}
-                whileHover={{ x: 3 }}
                 onClick={() => onCitationClick?.(citation)}
-                className="group rounded-xl p-3.5 cursor-pointer transition-all duration-200 bg-surface-container-low/75 hover:bg-surface-container/90 border border-outline hover:border-primary-container/40 shadow-xs hover:shadow-sm"
+                className="group rounded-xl p-3 cursor-pointer transition-colors bg-surface-container-low hover:bg-surface-container border border-outline hover:border-primary-container/35"
               >
-                <div className="flex justify-between items-center mb-1.5">
-                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md font-mono bg-primary-container/10 border border-primary-container/20 text-primary-container">
+                <div className="flex justify-between items-center mb-1.5 gap-2">
+                  <span className="text-xs font-medium px-2 py-0.5 rounded-md font-mono bg-primary-container/10 border border-primary-container/20 text-primary-container">
                     {citation.document_id}
                   </span>
-                  <span className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse-soft" />
+                  <span className="text-xs font-mono tabular-nums text-on-background/55">
                     {(citation.confidence * 100).toFixed(1)}% 匹配
                   </span>
                 </div>
-                <h4 className="text-[13.5px] font-semibold mb-1 text-on-background/85 group-hover:text-primary-container transition-colors leading-snug">
+                <h4 className="text-sm font-medium mb-1 text-on-background/90 group-hover:text-primary-container transition-colors leading-snug">
                   {citation.title}
                 </h4>
-                <p className="text-[12px] line-clamp-2 text-on-background/55 leading-relaxed">
+                <p className="text-xs line-clamp-2 text-on-background/55 leading-relaxed">
                   {citation.excerpt}
                 </p>
-              </motion.div>
+              </div>
             ))}
           </div>
         )}

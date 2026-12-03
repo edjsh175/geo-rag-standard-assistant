@@ -114,6 +114,284 @@
         }
       }
     },
+    "/api/agent/sessions": {
+      "get": {
+        "tags": [
+          "Agent 追踪与监控"
+        ],
+        "summary": "List Sessions",
+        "description": "List sessions owned by the authenticated principal.",
+        "operationId": "list_sessions_api_agent_sessions_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "title": "Response List Sessions Api Agent Sessions Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Agent 追踪与监控"
+        ],
+        "summary": "Create Session",
+        "description": "Create a new empty server-owned Agent session.",
+        "operationId": "create_session_api_agent_sessions_post",
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Create Session Api Agent Sessions Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agent/sessions/{session_id}": {
+      "get": {
+        "tags": [
+          "Agent 追踪与监控"
+        ],
+        "summary": "Get Session Detail",
+        "description": "Retrieve full conversation history, messages, and turns for a session.",
+        "operationId": "get_session_detail_api_agent_sessions__session_id__get",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Session Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Session Detail Api Agent Sessions  Session Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Agent 追踪与监控"
+        ],
+        "summary": "Delete Session",
+        "description": "Delete a session and clear associated pending executions.",
+        "operationId": "delete_session_api_agent_sessions__session_id__delete",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Session Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Session Api Agent Sessions  Session Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agent/sessions/{session_id}/turns/{turn_id}": {
+      "get": {
+        "tags": [
+          "Agent 追踪与监控"
+        ],
+        "summary": "Get Turn Trace",
+        "description": "Retrieve structured execution trace, ordered events, model calls, and snapshot refs for a turn.",
+        "operationId": "get_turn_trace_api_agent_sessions__session_id__turns__turn_id__get",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Session Id"
+            }
+          },
+          {
+            "name": "turn_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Turn Id"
+            }
+          },
+          {
+            "name": "principal_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional principal_id override; defaults to current admin",
+              "title": "Principal Id"
+            },
+            "description": "Optional principal_id override; defaults to current admin"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Turn Trace Api Agent Sessions  Session Id  Turns  Turn Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agent/traces/{trace_id}": {
+      "get": {
+        "tags": [
+          "Agent 追踪与监控"
+        ],
+        "summary": "Get Trace By Id",
+        "description": "Retrieve turn execution trace by its unique trace_id.",
+        "operationId": "get_trace_by_id_api_agent_traces__trace_id__get",
+        "parameters": [
+          {
+            "name": "trace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Trace Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Trace By Id Api Agent Traces  Trace Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/search/health": {
       "get": {
         "tags": [
@@ -198,6 +476,47 @@
             "description": "Successful Response",
             "content": {
               "text/event-stream": {}
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/search/query/cancel": {
+      "post": {
+        "tags": [
+          "智能检索"
+        ],
+        "summary": "Cancel Agent Run",
+        "operationId": "cancel_agent_run_api_search_query_cancel_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentCancelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentCancelResponse"
+                }
+              }
             }
           },
           "422": {
@@ -820,6 +1139,193 @@
             "description": "几何简化容差（度），0表示不简化"
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/spatial/upload/init": {
+      "post": {
+        "tags": [
+          "空间分析"
+        ],
+        "summary": "Init Chunked Upload",
+        "description": "Initialize a resumable chunked spatial upload session.",
+        "operationId": "init_chunked_upload_api_spatial_upload_init_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChunkedUploadInitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/spatial/upload/chunk": {
+      "post": {
+        "tags": [
+          "空间分析"
+        ],
+        "summary": "Upload Spatial Chunk",
+        "description": "Upload a single chunk for an active chunked upload session.",
+        "operationId": "upload_spatial_chunk_api_spatial_upload_chunk_post",
+        "parameters": [
+          {
+            "name": "upload_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Upload Id"
+            }
+          },
+          {
+            "name": "chunk_index",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Chunk Index"
+            }
+          },
+          {
+            "name": "chunk_hash",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Chunk Hash"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/spatial/upload/status": {
+      "get": {
+        "tags": [
+          "空间分析"
+        ],
+        "summary": "Get Chunked Upload Status",
+        "description": "Check upload progress and list uploaded/missing chunks for resumption.",
+        "operationId": "get_chunked_upload_status_api_spatial_upload_status_get",
+        "parameters": [
+          {
+            "name": "upload_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Upload Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/spatial/upload/complete": {
+      "post": {
+        "tags": [
+          "空间分析"
+        ],
+        "summary": "Complete Chunked Upload",
+        "description": "Reassemble chunks, verify final file checksum, and return assembled spatial file.",
+        "operationId": "complete_chunked_upload_api_spatial_upload_complete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChunkedUploadCompleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1912,323 +2418,69 @@
           }
         }
       }
-    },
-    "/api/agent/sessions": {
-      "get": {
-        "tags": [
-          "Agent 追踪与监控"
-        ],
-        "summary": "List Sessions",
-        "description": "List sessions owned by the authenticated principal.",
-        "operationId": "list_sessions_api_agent_sessions_get",
-        "parameters": [
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 100,
-              "minimum": 1,
-              "default": 50,
-              "title": "Limit"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "object"
-                  },
-                  "title": "Response List Sessions Api Agent Sessions Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "Agent 追踪与监控"
-        ],
-        "summary": "Create Session",
-        "description": "Create a new empty server-owned Agent session.",
-        "operationId": "create_session_api_agent_sessions_post",
-        "responses": {
-          "201": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "title": "Response Create Session Api Agent Sessions Post"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/agent/sessions/{session_id}": {
-      "get": {
-        "tags": [
-          "Agent 追踪与监控"
-        ],
-        "summary": "Get Session Detail",
-        "description": "Retrieve full conversation history, messages, and turns for a session.",
-        "operationId": "get_session_detail_api_agent_sessions__session_id__get",
-        "parameters": [
-          {
-            "name": "session_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Session Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "title": "Response Get Session Detail Api Agent Sessions  Session Id  Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "delete": {
-        "tags": [
-          "Agent 追踪与监控"
-        ],
-        "summary": "Delete Session",
-        "description": "Delete a session and clear associated pending executions.",
-        "operationId": "delete_session_api_agent_sessions__session_id__delete",
-        "parameters": [
-          {
-            "name": "session_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Session Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "title": "Response Delete Session Api Agent Sessions  Session Id  Delete"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/agent/sessions/{session_id}/turns/{turn_id}": {
-      "get": {
-        "tags": [
-          "Agent 追踪与监控"
-        ],
-        "summary": "Get Turn Trace",
-        "description": "Retrieve structured execution trace, ordered events, model calls, and snapshot refs for a turn.",
-        "operationId": "get_turn_trace_api_agent_sessions__session_id__turns__turn_id__get",
-        "parameters": [
-          {
-            "name": "session_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Session Id"
-            }
-          },
-          {
-            "name": "turn_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Turn Id"
-            }
-          },
-          {
-            "name": "principal_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Optional principal_id override; defaults to current admin",
-              "title": "Principal Id"
-            },
-            "description": "Optional principal_id override; defaults to current admin"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "title": "Response Get Turn Trace Api Agent Sessions  Session Id  Turns  Turn Id  Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/agent/traces/{trace_id}": {
-      "get": {
-        "tags": [
-          "Agent 追踪与监控"
-        ],
-        "summary": "Get Trace By Id",
-        "description": "Retrieve turn execution trace by its unique trace_id.",
-        "operationId": "get_trace_by_id_api_agent_traces__trace_id__get",
-        "parameters": [
-          {
-            "name": "trace_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Trace Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "title": "Response Get Trace By Id Api Agent Traces  Trace Id  Get"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/search/query/cancel": {
-      "post": {
-        "tags": [
-          "智能检索"
-        ],
-        "summary": "Cancel Agent Run",
-        "operationId": "cancel_agent_run_api_search_query_cancel_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AgentCancelRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AgentCancelResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
     }
   },
   "components": {
     "schemas": {
+      "AgentCancelRequest": {
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Session Id"
+          },
+          "turn_id": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Turn Id"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Reason",
+            "default": "user_requested"
+          }
+        },
+        "type": "object",
+        "required": [
+          "session_id",
+          "turn_id"
+        ],
+        "title": "AgentCancelRequest",
+        "description": "Request cancellation of one server-authoritative Agent turn."
+      },
+      "AgentCancelResponse": {
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "title": "Session Id"
+          },
+          "turn_id": {
+            "type": "string",
+            "title": "Turn Id"
+          },
+          "status": {
+            "type": "string",
+            "const": "cancel_requested",
+            "title": "Status",
+            "default": "cancel_requested"
+          },
+          "event_id": {
+            "type": "string",
+            "title": "Event Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "session_id",
+          "turn_id",
+          "event_id"
+        ],
+        "title": "AgentCancelResponse"
+      },
       "AuthUserResponse": {
         "properties": {
           "username": {
@@ -2273,7 +2525,7 @@
           "files": {
             "items": {
               "type": "string",
-              "contentMediaType": "application/octet-stream"
+              "format": "binary"
             },
             "type": "array",
             "title": "Files",
@@ -2310,7 +2562,7 @@
         "properties": {
           "file": {
             "type": "string",
-            "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "title": "File",
             "description": "Document to upload."
           },
@@ -2345,6 +2597,70 @@
         ],
         "title": "Body_upload_document_api_documents_upload_post"
       },
+      "BrowserToolReceipt": {
+        "properties": {
+          "tool_call_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Tool Call Id"
+          },
+          "tool_name": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Tool Name"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "succeeded",
+              "failed"
+            ],
+            "title": "Status"
+          },
+          "output": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "effect": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Effect"
+          },
+          "map_context": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Map Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "tool_call_id",
+          "tool_name",
+          "status",
+          "map_context"
+        ],
+        "title": "BrowserToolReceipt",
+        "description": "Browser-authoritative result for one pending GIS tool call."
+      },
       "ChatHistoryMessage": {
         "properties": {
           "role": {
@@ -2371,6 +2687,53 @@
         ],
         "title": "ChatHistoryMessage",
         "description": "Client-provided conversation history allowed in search requests."
+      },
+      "ChunkedUploadCompleteRequest": {
+        "properties": {
+          "upload_id": {
+            "type": "string",
+            "title": "Upload Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "upload_id"
+        ],
+        "title": "ChunkedUploadCompleteRequest"
+      },
+      "ChunkedUploadInitRequest": {
+        "properties": {
+          "filename": {
+            "type": "string",
+            "title": "Filename"
+          },
+          "total_size": {
+            "type": "integer",
+            "title": "Total Size"
+          },
+          "total_chunks": {
+            "type": "integer",
+            "title": "Total Chunks"
+          },
+          "file_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Hash"
+          }
+        },
+        "type": "object",
+        "required": [
+          "filename",
+          "total_size",
+          "total_chunks"
+        ],
+        "title": "ChunkedUploadInitRequest"
       },
       "DatabaseStatus": {
         "properties": {
@@ -2406,6 +2769,28 @@
           "message": {
             "type": "string",
             "title": "Message"
+          },
+          "access_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Access Token"
+          },
+          "token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Token"
           }
         },
         "type": "object",
@@ -2979,6 +3364,72 @@
             "title": "Similarity",
             "description": "Similarity score."
           },
+          "vector_similarity": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vector Similarity",
+            "description": "Raw cosine/vector similarity if vector branch."
+          },
+          "keyword_score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Keyword Score",
+            "description": "BM25 or keyword match score."
+          },
+          "rrf_score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rrf Score",
+            "description": "Fused Reciprocal Rank Fusion score."
+          },
+          "rerank_score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rerank Score",
+            "description": "Reranker output score (heuristic or cross-encoder)."
+          },
+          "final_rank_score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Final Rank Score",
+            "description": "Canonical final ranking score used for ordering."
+          },
+          "score_kind": {
+            "type": "string",
+            "title": "Score Kind",
+            "description": "The primary semantic source of final_rank_score ('similarity', 'keyword', 'rrf', 'rerank', 'composite').",
+            "default": "similarity"
+          },
           "metadata": {
             "additionalProperties": true,
             "type": "object",
@@ -3336,6 +3787,28 @@
           "message": {
             "type": "string",
             "title": "Message"
+          },
+          "access_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Access Token"
+          },
+          "token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Token"
           }
         },
         "type": "object",
@@ -3344,58 +3817,6 @@
           "message"
         ],
         "title": "LoginResponse"
-      },
-      "MapAction": {
-        "properties": {
-          "type": {
-            "type": "string",
-            "title": "Type"
-          },
-          "target": {
-            "type": "string",
-            "title": "Target"
-          },
-          "adcode": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Adcode"
-          },
-          "name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Name"
-          },
-          "payload": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Payload"
-          }
-        },
-        "type": "object",
-        "required": [
-          "type",
-          "target"
-        ],
-        "title": "MapAction"
       },
       "MetadataFilter": {
         "properties": {
@@ -3624,6 +4045,12 @@
             "description": "Whether to run the optional grounding reviewer for this request.",
             "default": false
           },
+          "compliance_mode": {
+            "type": "boolean",
+            "title": "Compliance Mode",
+            "description": "Enable strict standard-driven compliance mode (requires evidence grounding for buffer/setback operations).",
+            "default": false
+          },
           "thinking": {
             "anyOf": [
               {
@@ -3844,7 +4271,8 @@
           "map_action": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/MapAction"
+                "additionalProperties": true,
+                "type": "object"
               },
               {
                 "type": "null"
@@ -3875,6 +4303,30 @@
             ],
             "title": "Continuation Token",
             "description": "Opaque token required to resume a pending browser GIS tool call."
+          },
+          "remaining_steps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remaining Steps",
+            "description": "Authoritative remaining steps from backend ResourceFuse."
+          },
+          "remaining_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remaining Seconds",
+            "description": "Authoritative remaining seconds from backend ResourceFuse."
           }
         },
         "type": "object",
@@ -4142,13 +4594,6 @@
           "type": {
             "type": "string",
             "title": "Error Type"
-          },
-          "input": {
-            "title": "Input"
-          },
-          "ctx": {
-            "type": "object",
-            "title": "Context"
           }
         },
         "type": "object",
@@ -4158,128 +4603,6 @@
           "type"
         ],
         "title": "ValidationError"
-      },
-      "BrowserToolReceipt": {
-        "properties": {
-          "tool_call_id": {
-            "type": "string",
-            "minLength": 1,
-            "title": "Tool Call Id"
-          },
-          "tool_name": {
-            "type": "string",
-            "minLength": 1,
-            "title": "Tool Name"
-          },
-          "status": {
-            "type": "string",
-            "enum": [
-              "succeeded",
-              "failed"
-            ],
-            "title": "Status"
-          },
-          "output": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Output"
-          },
-          "error": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Error"
-          },
-          "effect": {
-            "additionalProperties": true,
-            "type": "object",
-            "title": "Effect"
-          },
-          "map_context": {
-            "additionalProperties": true,
-            "type": "object",
-            "title": "Map Context"
-          }
-        },
-        "type": "object",
-        "required": [
-          "tool_call_id",
-          "tool_name",
-          "status",
-          "map_context"
-        ],
-        "title": "BrowserToolReceipt",
-        "description": "Browser-authoritative result for one pending GIS tool call."
-      },
-      "AgentCancelRequest": {
-        "properties": {
-          "session_id": {
-            "type": "string",
-            "maxLength": 255,
-            "minLength": 1,
-            "title": "Session Id"
-          },
-          "turn_id": {
-            "type": "string",
-            "maxLength": 64,
-            "minLength": 1,
-            "title": "Turn Id"
-          },
-          "reason": {
-            "type": "string",
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Reason",
-            "default": "user_requested"
-          }
-        },
-        "type": "object",
-        "required": [
-          "session_id",
-          "turn_id"
-        ],
-        "title": "AgentCancelRequest",
-        "description": "Request cancellation of one server-authoritative Agent turn."
-      },
-      "AgentCancelResponse": {
-        "properties": {
-          "session_id": {
-            "type": "string",
-            "title": "Session Id"
-          },
-          "turn_id": {
-            "type": "string",
-            "title": "Turn Id"
-          },
-          "status": {
-            "const": "cancel_requested",
-            "title": "Status",
-            "default": "cancel_requested"
-          },
-          "event_id": {
-            "type": "string",
-            "title": "Event Id"
-          }
-        },
-        "type": "object",
-        "required": [
-          "session_id",
-          "turn_id",
-          "event_id"
-        ],
-        "title": "AgentCancelResponse"
       }
     }
   }

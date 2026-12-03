@@ -13,6 +13,7 @@ export function useMapViewerState() {
   const setViewMode = useMapStore((s) => s.setViewMode);
   const activeRegion = useMapStore((s) => s.activeRegion);
   const setActiveRegion = useMapStore((s) => s.setActiveRegion);
+  const viewState = useMapStore((s) => s.viewState);
   const setViewState = useMapStore((s) => s.setViewState);
   const resetView = useMapStore((s) => s.resetView);
 
@@ -112,6 +113,7 @@ export function useMapViewerState() {
     setViewMode,
     activeRegion,
     setActiveRegion,
+    viewState,
     resetView,
     layers,
     setLayers,

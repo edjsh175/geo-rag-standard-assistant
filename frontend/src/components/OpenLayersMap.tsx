@@ -6,6 +6,8 @@ import TileLayer from 'ol/layer/Tile';
 import VectorImageLayer from 'ol/layer/VectorImage';
 import VectorSource from 'ol/source/Vector';
 import XYZ from 'ol/source/XYZ';
+import { unByKey } from 'ol/Observable';
+import type { EventsKey } from 'ol/events';
 import { fromLonLat, toLonLat, transformExtent } from 'ol/proj';
 import GeoJSON from 'ol/format/GeoJSON';
 import { Style, Stroke, Fill } from 'ol/style';
@@ -15,6 +17,15 @@ import type MapBrowserEvent from 'ol/MapBrowserEvent';
 import { loadProvinceCollection } from '../lib/bootstrap';
 import { getMapFitPadding, type MapLayoutMode } from '../lib/mapViewport';
 import { useMapStore, INITIAL_VIEW, type ActiveRegion } from '../store/useMapStore';
+import {
+  createBasemapFallbackController,
+  getSatelliteBasemapUrl,
+  getTiandituTileUrl,
+  getVectorBasemapUrl,
+  requiresCrossOriginAnonymous,
+  type SatelliteBasemapProvider,
+  type VectorBasemapProvider,
+} from '../gis/basemapFallback';
 import { createBrowserGisRuntime } from '../gis/createBrowserGisRuntime';
 import { registerBrowserGisRuntime } from '../gis/browserBridge';
 import { GisExecutionError } from '../gis/contracts';
@@ -30,6 +41,7 @@ interface OpenLayersMapProps {
   theme?: 'light' | 'dark';
   layoutMode?: MapLayoutMode;
   viewportWidth?: number;
+  extraRightPadding?: number;
   layers: {
     admin: boolean;
     wms: boolean;
@@ -42,6 +54,48 @@ interface OpenLayersMapProps {
 
 const TECH_ORANGE = '#f07040';
 const CHINA_EXTENT_4326: [number, number, number, number] = [73, 12, 135, 54];
+const OVERVIEW_ZOOM_THRESHOLD = INITIAL_VIEW.zoom + 0.75;
+
+export const isValidRegionAdcode = (adcode: string): boolean => /^\d{6}$/.test(adcode.trim());
+
+export interface RegionFeatureResolution {
+  feature: Feature | null;
+  isExactMatch: boolean;
+}
+
+export const resolveRegionFeature = (
+  features: Feature[],
+  adcode: string,
+): RegionFeatureResolution => {
+  const normalized = adcode.trim();
+  const exact = features.find((item) => String(item.get('adcode') ?? '') === normalized) ?? null;
+  if (exact) {
+    return { feature: exact, isExactMatch: true };
+  }
+  if (isValidRegionAdcode(normalized)) {
+    const parentAdcode = `${normalized.slice(0, 2)}0000`;
+    const parent = features.find((item) => String(item.get('adcode') ?? '') === parentAdcode) ?? null;
+    if (parent) {
+      return { feature: parent, isExactMatch: false };
+    }
+  }
+  return { feature: null, isExactMatch: false };
+};
+
+export const createSelectRegionHandler = (
+  getFeatures: () => Feature[],
+  setActiveRegion: (region: ActiveRegion | null) => void,
+) => async ({ adcode, name }: { adcode: string; name: string }) => {
+  const normalizedAdcode = String(adcode ?? '').trim();
+  const normalizedName = String(name ?? '').trim();
+  const { feature } = resolveRegionFeature(getFeatures(), normalizedAdcode);
+  const hasValidFallback = isValidRegionAdcode(normalizedAdcode) && Boolean(normalizedName);
+  if ((!feature && !hasValidFallback) || !normalizedName) {
+    throw new GisExecutionError('UNKNOWN_REGION', `未知行政区: ${normalizedAdcode || adcode}`);
+  }
+  setActiveRegion({ adcode: normalizedAdcode, name: normalizedName });
+  return { adcode: normalizedAdcode, name: normalizedName };
+};
 
 // 默认：极细边框，低透明填充
 const DEFAULT_STYLE = new Style({
@@ -71,6 +125,7 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
   theme = 'dark',
   layoutMode = 'standard',
   viewportWidth = typeof window === 'undefined' ? 1920 : window.innerWidth,
+  extraRightPadding = 0,
   layers,
   onReady,
   onAgentLayerVisibilityChange,
@@ -80,11 +135,14 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
   const provincesLayerRef = useRef<VectorImageLayer | null>(null);
   const provincesSourceRef = useRef<VectorSource | null>(null);
   const baseLayersRef = useRef<{ cartoLight?: TileLayer, cartoDark?: TileLayer, tdtCva?: TileLayer, satellite?: TileLayer }>({});
+  const tdtLabelsEnabledRef = useRef(true);
   const geoJsonCache = useRef<any>(null);
   const readyNotifiedRef = useRef(false);
   const onReadyRef = useRef(onReady);
   const layoutModeRef = useRef<MapLayoutMode>(layoutMode);
   const viewportWidthRef = useRef(viewportWidth);
+  const extraRightPaddingRef = useRef(extraRightPadding);
+  const visibleRef = useRef(visible);
 
   // 交互状态
   const hoveredFeatureRef = useRef<Feature | null>(null);
@@ -103,7 +161,9 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
   useEffect(() => {
     layoutModeRef.current = layoutMode;
     viewportWidthRef.current = viewportWidth;
-  }, [layoutMode, viewportWidth]);
+    extraRightPaddingRef.current = extraRightPadding;
+    visibleRef.current = visible;
+  }, [layoutMode, viewportWidth, extraRightPadding, visible]);
 
   const notifyReady = useCallback(() => {
     if (!readyNotifiedRef.current) {
@@ -114,7 +174,7 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
 
   const getFitPadding = useCallback((map: Map) => {
     const [mapWidth = viewportWidthRef.current] = map.getSize() ?? [];
-    return getMapFitPadding(layoutModeRef.current, mapWidth);
+    return getMapFitPadding(layoutModeRef.current, mapWidth, extraRightPaddingRef.current);
   }, []);
 
   const flyToExtent = useCallback((extent: [number, number, number, number], maxZoom = 9) => {
@@ -178,30 +238,24 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
     const source = provincesSourceRef.current;
     if (!source) return;
 
-    let styleChanged = false;
-    let targetFeature: Feature | null = null;
+    const { feature: targetFeature, isExactMatch } = adcode
+      ? resolveRegionFeature(source.getFeatures(), adcode)
+      : { feature: null, isExactMatch: false };
 
-    if (selectedFeatureRef.current && String(selectedFeatureRef.current.get('adcode')) !== adcode) {
+    let styleChanged = false;
+
+    if (selectedFeatureRef.current && selectedFeatureRef.current !== targetFeature) {
       selectedFeatureRef.current.setStyle(DEFAULT_STYLE);
       selectedFeatureRef.current = null;
       styleChanged = true;
     }
 
-    if (!adcode) {
+    if (!targetFeature) {
       if (styleChanged) {
         mapRef.current?.renderSync();
       }
       return;
     }
-
-    for (const feature of source.getFeatures()) {
-      if (String(feature.get('adcode')) === adcode) {
-        targetFeature = feature;
-        break;
-      }
-    }
-
-    if (!targetFeature) return;
 
     if (selectedFeatureRef.current !== targetFeature) {
       targetFeature.setStyle(SELECTED_STYLE);
@@ -214,11 +268,13 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
     }
 
     if (shouldFly) {
-      setTimeout(() => {
-        if (targetFeature) {
+      const currentZoom = mapRef.current?.getView().getZoom();
+      const isAtOverviewZoom = currentZoom == null || currentZoom <= OVERVIEW_ZOOM_THRESHOLD;
+      if (isExactMatch || isAtOverviewZoom) {
+        setTimeout(() => {
           flyToFeature(targetFeature);
-        }
-      }, 10);
+        }, 10);
+      }
     }
   }, [flyToFeature]);
 
@@ -291,7 +347,7 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
   }, [visible, syncHighlight]);
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visibleRef.current) return;
     const map = mapRef.current;
     if (!map) return;
 
@@ -302,7 +358,7 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
     } else {
       flyToOverview();
     }
-  }, [layoutMode, viewportWidth, visible, syncHighlight, flyToOverview]);
+  }, [layoutMode, viewportWidth, extraRightPadding, syncHighlight, flyToOverview]);
 
   // ==================== 初始化地图 + 交互 ====================
   useEffect(() => {
@@ -322,53 +378,144 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
     provincesSourceRef.current = provincesSource;
     provincesLayerRef.current = provincesLayer;
 
-    const TDT_TK = import.meta.env.VITE_TIANDITU_TK || '';
-    const getTiandituUrl = (layer: 'vec_w' | 'cva_w' | 'img_w') =>
-      `/tianditu/DataServer?T=${layer}&x={x}&y={y}&l={z}&tk=${TDT_TK}`;
+    const TDT_TK = (import.meta.env.VITE_TIANDITU_TK || '').trim();
+    const fallbackController = createBasemapFallbackController({
+      hasTiandituToken: Boolean(TDT_TK),
+    });
+    const initialVectorProvider = fallbackController.getVectorProvider();
+    const initialSatelliteProvider = fallbackController.getSatelliteProvider();
+    tdtLabelsEnabledRef.current = initialVectorProvider === 'tianditu';
 
-    // Same-origin Tianditu vector base map for mainland network reliability.
+    const createBasemapXyzSource = (
+      url: string,
+      provider: VectorBasemapProvider | SatelliteBasemapProvider,
+    ) =>
+      new XYZ({
+        url,
+        ...(requiresCrossOriginAnonymous(provider)
+          ? { crossOrigin: 'anonymous' as const }
+          : {}),
+      });
+
+    // Same-origin Tianditu vector base map with automatic fallback to Carto light / OSM.
     const cartoLightLayer = new TileLayer({
-      source: new XYZ({
-        url: getTiandituUrl('vec_w'),
-      }),
+      source: createBasemapXyzSource(
+        getVectorBasemapUrl(initialVectorProvider, TDT_TK),
+        initialVectorProvider,
+      ),
       preload: 4,
       visible: !layers.wms && theme === 'light',
     });
     cartoLightLayer.setProperties({ gisLayerRef: 'base:vector-light', gisLayerName: '矢量底图（浅色）', gisLayerKind: 'base' });
 
-    // Dark mode reuses Tianditu through the same proxy for mainland reliability.
+    // Dark mode uses .geoai-dark-basemap invert filter; light tiles invert cleanly without double inversion.
     const cartoDarkLayer = new TileLayer({
       className: 'ol-layer geoai-dark-basemap',
-      source: new XYZ({
-        url: getTiandituUrl('vec_w'),
-      }),
+      source: createBasemapXyzSource(
+        getVectorBasemapUrl(initialVectorProvider, TDT_TK),
+        initialVectorProvider,
+      ),
       preload: 4,
       visible: !layers.wms && theme === 'dark',
     });
     cartoDarkLayer.setProperties({ gisLayerRef: 'base:vector-dark', gisLayerName: '矢量底图（深色）', gisLayerKind: 'base' });
 
-    // 天地图中文注记
+    // 天地图中文注记（仅在矢量底图使用 tianditu 时启用）
     const tdtCvaLayer = new TileLayer({
       className: 'ol-layer geoai-tdt-labels',
       source: new XYZ({
-        url: getTiandituUrl('cva_w'),
+        url: getTiandituTileUrl('cva_w', TDT_TK),
       }),
       preload: 4,
-      visible: true, // 注记始终保持在上面（如果你希望在卫星下也显示的话。如果没有字就不显示，可以改为 !layers.wms）
+      visible: !layers.wms && tdtLabelsEnabledRef.current,
     });
     tdtCvaLayer.setProperties({ gisLayerRef: 'base:labels', gisLayerName: '中文注记', gisLayerKind: 'annotation' });
-    // 如果用户希望保留原有逻辑(wms下没字)：
-    tdtCvaLayer.setVisible(!layers.wms);
+    tdtCvaLayer.setVisible(!layers.wms && tdtLabelsEnabledRef.current);
 
-    // 天地图卫星影像
+    // 卫星影像（天地图影像优先，失败时回退 Esri World Imagery）
     const satelliteLayer = new TileLayer({
-      source: new XYZ({
-        url: getTiandituUrl('img_w'),
-      }),
+      source: createBasemapXyzSource(
+        getSatelliteBasemapUrl(initialSatelliteProvider, TDT_TK),
+        initialSatelliteProvider,
+      ),
       preload: 4,
       visible: layers.wms,
     });
     satelliteLayer.setProperties({ gisLayerRef: 'base:satellite', gisLayerName: '卫星影像', gisLayerKind: 'base' });
+
+    let vectorListenerKeys: EventsKey[] = [];
+    let satelliteListenerKey: EventsKey | null = null;
+    let tdtCvaListenerKey: EventsKey | null = null;
+
+    const detachVectorListeners = () => {
+      if (vectorListenerKeys.length > 0) {
+        unByKey(vectorListenerKeys);
+        vectorListenerKeys = [];
+      }
+    };
+
+    const attachVectorListeners = () => {
+      detachVectorListeners();
+      const lightSource = cartoLightLayer.getSource();
+      const darkSource = cartoDarkLayer.getSource();
+      const handleVectorTileError = () => {
+        const next = fallbackController.recordVectorError();
+        if (!next.changed) return;
+
+        const nextUrl = getVectorBasemapUrl(next.provider, TDT_TK);
+        if (next.provider !== 'tianditu') {
+          tdtLabelsEnabledRef.current = false;
+          tdtCvaLayer.setVisible(false);
+        }
+        cartoLightLayer.setSource(createBasemapXyzSource(nextUrl, next.provider));
+        cartoDarkLayer.setSource(createBasemapXyzSource(nextUrl, next.provider));
+        attachVectorListeners();
+      };
+
+      if (lightSource) {
+        vectorListenerKeys.push(lightSource.on('tileloaderror', handleVectorTileError));
+      }
+      if (darkSource && darkSource !== lightSource) {
+        vectorListenerKeys.push(darkSource.on('tileloaderror', handleVectorTileError));
+      }
+    };
+
+    const detachSatelliteListener = () => {
+      if (satelliteListenerKey) {
+        unByKey(satelliteListenerKey);
+        satelliteListenerKey = null;
+      }
+    };
+
+    const attachSatelliteListener = () => {
+      detachSatelliteListener();
+      const satSource = satelliteLayer.getSource();
+      if (!satSource) return;
+
+      satelliteListenerKey = satSource.on('tileloaderror', () => {
+        const next = fallbackController.recordSatelliteError();
+        if (!next.changed) return;
+
+        const nextUrl = getSatelliteBasemapUrl(next.provider, TDT_TK);
+        satelliteLayer.setSource(createBasemapXyzSource(nextUrl, next.provider));
+        attachSatelliteListener();
+      });
+    };
+
+    const cvaSource = tdtCvaLayer.getSource();
+    if (cvaSource) {
+      let cvaErrorCount = 0;
+      tdtCvaListenerKey = cvaSource.on('tileloaderror', () => {
+        cvaErrorCount += 1;
+        if (cvaErrorCount >= 3 && tdtLabelsEnabledRef.current) {
+          tdtLabelsEnabledRef.current = false;
+          tdtCvaLayer.setVisible(false);
+        }
+      });
+    }
+
+    attachVectorListeners();
+    attachSatelliteListener();
 
     baseLayersRef.current = { cartoLight: cartoLightLayer, cartoDark: cartoDarkLayer, tdtCva: tdtCvaLayer, satellite: satelliteLayer };
 
@@ -393,16 +540,10 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
       map,
       () => getFitPadding(map),
       onAgentLayerVisibilityChange,
-      async ({ adcode, name }) => {
-        const feature = provincesSourceRef.current?.getFeatures().find(
-          (item) => String(item.get('adcode') ?? '') === adcode,
-        );
-        if (!feature) {
-          throw new GisExecutionError('UNKNOWN_REGION', `未知行政区: ${adcode}`);
-        }
-        setActiveRegion({ adcode, name });
-        return { adcode, name };
-      },
+      createSelectRegionHandler(
+        () => provincesSourceRef.current?.getFeatures() ?? [],
+        setActiveRegion,
+      ),
     );
     const unregisterGisRuntime = registerBrowserGisRuntime('2d', gisRuntime);
 
@@ -451,6 +592,19 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
 
     // —————— Click → 写入全局 Store ——————
     map.on('singleclick', (evt: MapBrowserEvent<PointerEvent>) => {
+      if (!provincesLayer.getVisible()) return;
+
+      let clickedUserFeature = false;
+      map.forEachFeatureAtPixel(
+        evt.pixel,
+        () => {
+          clickedUserFeature = true;
+          return true;
+        },
+        { hitTolerance: 2, layerFilter: (l) => Boolean(l.get('gisUserLayerRef')) }
+      );
+      if (clickedUserFeature) return;
+
       let clicked = false;
 
       map.forEachFeatureAtPixel(
@@ -535,16 +689,23 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
       });
       provincesSourceRef.current.clear();
       provincesSourceRef.current.addFeatures(features);
+      syncHighlight(useMapStore.getState().activeRegion?.adcode ?? null, false);
       notifyReady();
     })();
 
     return () => {
+      detachVectorListeners();
+      detachSatelliteListener();
+      if (tdtCvaListenerKey) {
+        unByKey(tdtCvaListenerKey);
+        tdtCvaListenerKey = null;
+      }
       unregisterGisRuntime();
       gisRuntime.dispose();
       viewport.removeEventListener('pointerleave', handlePointerLeave);
       map.setTarget(undefined);
     };
-  }, [loadProvincesData, flyToFeature, flyToOverview, notifyReady, onAgentLayerVisibilityChange, setActiveRegion]);
+  }, [loadProvincesData, flyToFeature, flyToOverview, notifyReady, onAgentLayerVisibilityChange, setActiveRegion, syncHighlight]);
 
   // ==================== 图层可见性 ====================
   useEffect(() => {
@@ -555,7 +716,7 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
     if (cartoLight && cartoDark && tdtCva && satellite) {
       cartoLight.setVisible(!layers.wms && theme === 'light');
       cartoDark.setVisible(!layers.wms && theme === 'dark');
-      tdtCva.setVisible(!layers.wms);
+      tdtCva.setVisible(!layers.wms && tdtLabelsEnabledRef.current);
       satellite.setVisible(layers.wms);
     }
   }, [layers, theme]);

@@ -19,7 +19,7 @@ class StandardScopeConstraint:
 class RetrievalQuery:
     query_text: str
     top_k: int = 10
-    threshold: float = 0.7
+    threshold: float = 0.35
     search_mode: str = "hybrid"
     use_rerank: bool = True
     metadata_filter: MetadataFilter | None = None

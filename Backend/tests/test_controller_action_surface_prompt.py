@@ -103,7 +103,7 @@ async def test_clarify_instructions_match_current_action_space() -> None:
     prompt_without_clarify = await _capture_prompt(controller, client, state)
 
     assert "call clarify with no arguments" not in prompt_without_clarify
-    assert "Choose exactly one action from the current Action Space" in prompt_without_clarify
+    assert "Choose the next action(s) from the current Action Space" in prompt_without_clarify
 
     controller, client, state = _controller_with_action_state(
         identity_status="ambiguous",
@@ -167,8 +167,11 @@ async def test_current_turn_observations_bound_specific_and_repeated_reads() -> 
         question='Read feature_ref="uf_current" again and compare the reads.',
         observations=(one_read,),
     )
-    assert "get_feature_geometry" in client.requests[0].messages[1]["content"]
-    assert "uf_current" in client.requests[0].messages[1]["content"]
+    one_read_messages = client.requests[0].messages
+    assert one_read_messages[2]["role"] == "assistant"
+    assert one_read_messages[2]["tool_calls"][0]["function"]["name"] == "get_feature_geometry"
+    assert one_read_messages[3]["role"] == "tool"
+    assert "uf_current" in one_read_messages[3]["content"]
     assert "for a repeated read, obtain exactly two successful current-turn reads" in one_read_prompt.lower()
     assert "continue any other requested steps" in one_read_prompt.lower()
 
@@ -188,7 +191,9 @@ async def test_current_turn_observations_bound_specific_and_repeated_reads() -> 
         question='Read feature_ref="uf_current" again and compare the reads.',
         observations=(one_read, second_read),
     )
-    assert "uf_current" in client.requests[0].messages[1]["content"]
+    two_read_tool_messages = [m for m in client.requests[0].messages if m.get("role") == "tool"]
+    assert len(two_read_tool_messages) == 2
+    assert all("uf_current" in m["content"] for m in two_read_tool_messages)
     assert "compare the feature refs and geometry values" in two_reads_prompt.lower()
     assert "provide the comparison and continue any other requested steps" in two_reads_prompt.lower()
     assert "finalize only when the full user request is satisfied" in two_reads_prompt.lower()

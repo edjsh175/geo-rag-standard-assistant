@@ -304,15 +304,15 @@ async def test_j08_large_geometry_bounding_and_truncation(mock_spatial_db) -> No
                 return self_r
 
             def one(self_r):
-                # Simulate large geometry whose serialized GeoJSON exceeds 8KB limit
-                huge_ring = [[104.0 + (i * 0.0001), 30.0 + (i * 0.0001)] for i in range(1500)]
+                # Simulate large geometry whose serialized GeoJSON exceeds 256KB limit
+                huge_ring = [[104.0 + (i * 0.00001), 30.0 + (i * 0.00001)] for i in range(13000)]
                 huge_ring.append(huge_ring[0])
                 huge_poly = {"type": "Polygon", "coordinates": [huge_ring]}
                 return {
                     "left_found": True,
                     "right_found": True,
                     "geom_type": "ST_Polygon",
-                    "n_points": 1501,
+                    "n_points": 13001,
                     "area_m2": 99999999.0,
                     "bbox": [104.0, 30.0, 105.0, 31.0],
                     "geometry": huge_poly,
@@ -331,9 +331,9 @@ async def test_j08_large_geometry_bounding_and_truncation(mock_spatial_db) -> No
         right={"geometry": poly2},
         operation="intersection",
     )
-    assert res["point_count"] == 1501
+    assert res["point_count"] == 13001
     assert res["area_m2"] == 99999999.0
     assert res["bbox"] == [104.0, 30.0, 105.0, 31.0]
-    # Truncated because serialized JSON exceeds 8192 bytes
+    # Truncated because serialized JSON exceeds 262144 bytes
     assert res["geometry"] is None
     assert res["geometry_truncated"] is True

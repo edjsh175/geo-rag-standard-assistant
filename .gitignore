@@ -174,6 +174,7 @@ data/external/
 !evals/fixtures/sample_shapefile/sample_shapefile.dbf
 !evals/fixtures/sample_shapefile/sample_shapefile.prj
 !evals/fixtures/sample_shapefile/sample_shapefile.cpg
+!evals/fixtures/site_selection_demo/*.geojson
 
 # Keep reproducible frontend build config under version control
 !frontend/package.json
@@ -231,6 +232,7 @@ evals/results/
 /导学-GeoRAG.md
 /面经-GeoRAG.md
 docs/memory_share.md
+docs/archive/personal-notes/
 frontend/tests/1121.html
 frontend/tests/index.js
 frontend/tests/cesium鼠标交互测试/

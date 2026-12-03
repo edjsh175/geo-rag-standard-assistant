@@ -26,7 +26,7 @@ export const ToolRow: React.FC<ToolRowProps> = ({ tool, paused = false }) => {
       : tool.status === 'waiting_browser' ? 'waiting' : 'running';
   const title = titles[tool.toolName] || tool.toolName || '未知工具';
   return <DisclosureRow
-    icon={tool.executionSite === 'browser' ? <Globe className="h-3.5 w-3.5 text-sky-500" /> : <Wrench className="h-3.5 w-3.5 text-on-background/50" />}
+    icon={tool.executionSite === 'browser' ? <Globe className="h-3.5 w-3.5 text-on-background/55" strokeWidth={1.5} /> : <Wrench className="h-3.5 w-3.5 text-on-background/55" strokeWidth={1.5} />}
     title={title}
     summary={`调用 ${tool.callId}${tool.executionSite === 'browser' ? ' · 浏览器地图运行时' : ''}`}
     status={rowStatus}

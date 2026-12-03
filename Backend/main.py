@@ -59,6 +59,18 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    logger.info("Closing cached search and LLM resources...")
+    try:
+        from app.api.search_routes import close_cached_search_resources
+        await close_cached_search_resources()
+    except Exception as exc:
+        logger.warning("Failed to close cached search resources: %s", exc)
+    if hasattr(llm_config, "close"):
+        try:
+            await llm_config.close()
+        except Exception as exc:
+            logger.warning("Failed to close LLM client: %s", exc)
+
     logger.info("Closing database connections...")
     await db_manager.close()
     logger.info("Database connections closed.")

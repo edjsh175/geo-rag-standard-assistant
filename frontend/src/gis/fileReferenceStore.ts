@@ -10,6 +10,72 @@ type DatasetRecord = AvailableVectorFile & {
 };
 
 const records = new Map<string, DatasetRecord>();
+const GEOJSON_GEOMETRY_TYPES = new Set([
+  'Point',
+  'MultiPoint',
+  'LineString',
+  'MultiLineString',
+  'Polygon',
+  'MultiPolygon',
+  'GeometryCollection',
+]);
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+const isValidGeoJsonGeometry = (geometry: unknown): boolean => {
+  if (!isPlainObject(geometry) || typeof geometry.type !== 'string') return false;
+  if (!GEOJSON_GEOMETRY_TYPES.has(geometry.type)) return false;
+  if (geometry.type === 'GeometryCollection') {
+    return (
+      Array.isArray(geometry.geometries) &&
+      geometry.geometries.length > 0 &&
+      geometry.geometries.every(isValidGeoJsonGeometry)
+    );
+  }
+  return Array.isArray(geometry.coordinates) && geometry.coordinates.length > 0;
+};
+
+const validateGeoJsonText = (rawText: string) => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new GisExecutionError('INVALID_VECTOR_DATASET', 'GeoJSON 格式无效，无法解析 JSON');
+  }
+  if (!isPlainObject(parsed) || typeof parsed.type !== 'string') {
+    throw new GisExecutionError('INVALID_VECTOR_DATASET', 'GeoJSON 缺少有效的 type 字段');
+  }
+  if (parsed.type === 'FeatureCollection') {
+    if (!Array.isArray(parsed.features) || parsed.features.length === 0) {
+      throw new GisExecutionError('INVALID_VECTOR_DATASET', 'GeoJSON FeatureCollection 至少需要包含 1 个有效要素');
+    }
+    const hasValidFeature = parsed.features.some(
+      (item) => isPlainObject(item) && item.type === 'Feature' && isValidGeoJsonGeometry(item.geometry),
+    );
+    if (!hasValidFeature) {
+      throw new GisExecutionError('INVALID_VECTOR_DATASET', 'GeoJSON FeatureCollection 中没有包含有效几何的要素');
+    }
+    return;
+  }
+  if (parsed.type === 'Feature') {
+    if (!isValidGeoJsonGeometry(parsed.geometry)) {
+      throw new GisExecutionError('INVALID_VECTOR_DATASET', 'GeoJSON Feature 缺少有效几何对象');
+    }
+    return;
+  }
+  if (GEOJSON_GEOMETRY_TYPES.has(parsed.type)) {
+    if (!isValidGeoJsonGeometry(parsed)) {
+      throw new GisExecutionError('INVALID_VECTOR_DATASET', 'GeoJSON 几何对象坐标无效或为空');
+    }
+    return;
+  }
+  throw new GisExecutionError(
+    'INVALID_VECTOR_DATASET',
+    '不支持的 GeoJSON 类型，需为 FeatureCollection、Feature 或标准几何对象',
+  );
+};
+
 const splitName = (name: string) => {
   const match = /^(.*)\.([^.]+)$/.exec(name.trim());
   if (!match) throw new GisExecutionError('INVALID_ARGUMENT', '文件缺少扩展名');
@@ -36,6 +102,7 @@ export const registerVectorDataset = async (input: FileList | File[]): Promise<A
     files = await fromZip(files[0]);
   }
   if (files.length === 1 && ['geojson', 'json'].includes(splitName(files[0].name).ext)) {
+    validateGeoJsonText(await files[0].text());
     const { base } = splitName(files[0].name);
     const record: DatasetRecord = {
       file_ref: `vf_${crypto.randomUUID()}`,

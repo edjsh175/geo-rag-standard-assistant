@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import re
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 import uuid
 
 from minio import Minio
@@ -23,7 +23,6 @@ from app.core.config import settings
 from app.models.document_models import (
     Document,
     DocumentMetadata,
-    DocumentUpdateRequest,
     SpatialMetadata,
 )
 from app.services.document_lifecycle_service import DocumentLifecycleService
@@ -37,6 +36,12 @@ ALLOWED_EXTENSION_MIME_MAP = {
     ".doc": {"application/msword"},
     ".docx": {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    },
+    ".xlsx": {
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    },
+    ".xlsm": {
+        "application/vnd.ms-excel.sheet.macroenabled.12",
     },
     ".txt": {"text/plain"},
     ".md": {"text/markdown", "text/plain"},
@@ -286,90 +291,3 @@ class DocumentService:
             "content_type": guessed_content_type,
             "stream": response,
         }
-
-    async def get_document(self, doc_id: str) -> Optional[Document]:
-        try:
-            return None
-        except Exception as exc:
-            logger.error("Failed to get document %s: %s", doc_id, exc)
-            return None
-
-    async def list_documents(
-        self,
-        page: int = 1,
-        page_size: int = 20,
-        filters: Optional[Dict[str, Any]] = None,
-    ) -> List[Document]:
-        try:
-            return []
-        except Exception as exc:
-            logger.error("Failed to list documents: %s", exc)
-            return []
-
-    async def update_document(
-        self,
-        doc_id: str,
-        update_request: DocumentUpdateRequest,
-    ) -> Optional[Document]:
-        try:
-            return None
-        except Exception as exc:
-            logger.error("Failed to update document %s: %s", doc_id, exc)
-            return None
-
-    async def delete_document(self, doc_id: str) -> bool:
-        try:
-            logger.info("Document deleted: %s", doc_id)
-            return True
-        except Exception as exc:
-            logger.error("Failed to delete document %s: %s", doc_id, exc)
-            return False
-
-    async def reindex_document(self, doc_id: str) -> bool:
-        try:
-            logger.info("Document reindexed: %s", doc_id)
-            return True
-        except Exception as exc:
-            logger.error("Failed to reindex document %s: %s", doc_id, exc)
-            return False
-
-    async def get_document_statistics(self) -> Dict[str, Any]:
-        try:
-            return {
-                "total_documents": 0,
-                "total_size": 0,
-                "indexed_count": 0,
-                "failed_count": 0,
-                "by_file_type": {},
-                "by_category": {},
-                "by_date": {},
-            }
-        except Exception as exc:
-            logger.error("Failed to get document statistics: %s", exc)
-            return {}
-
-    async def search_documents(
-        self,
-        query: str,
-        filters: Optional[Dict[str, Any]] = None,
-        limit: int = 10,
-    ) -> List[Document]:
-        try:
-            return []
-        except Exception as exc:
-            logger.error("Failed to search documents: %s", exc)
-            return []
-
-    async def export_documents(
-        self,
-        doc_ids: List[str],
-        export_format: str = "json",
-    ) -> bytes:
-        try:
-            data = {"documents": []}
-            if export_format == "json":
-                return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-            raise ValueError(f"Unsupported export format: {export_format}")
-        except Exception as exc:
-            logger.error("Failed to export documents: %s", exc)
-            raise

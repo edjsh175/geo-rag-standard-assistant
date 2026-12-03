@@ -3,6 +3,7 @@
 支持 OpenAI、智谱AI、DeepSeek 等
 """
 
+from collections.abc import Mapping, Sequence
 import inspect
 import json
 import logging
@@ -38,29 +39,36 @@ class LLMConfig:
 
     def __init__(self):
         self.openai_client: Optional[AsyncOpenAI] = None
+        self._provider_clients: Dict[str, AsyncOpenAI] = {}
         self.embedding_provider: EmbeddingProvider = EmbeddingProvider.OPENAI
         self._initialize()
+
+    @staticmethod
+    def _build_http_client(*, proxy: Optional[str], timeout: Any) -> httpx.AsyncClient:
+        """Create an httpx AsyncClient with connection pooling and explicit proxy handling."""
+        client_kwargs: dict[str, Any] = {
+            "timeout": timeout,
+            "limits": httpx.Limits(max_connections=100, max_keepalive_connections=20),
+            "trust_env": False,
+        }
+        if proxy:
+            if "proxy" in inspect.signature(httpx.AsyncClient.__init__).parameters:
+                client_kwargs["proxy"] = proxy
+            else:
+                client_kwargs["proxies"] = proxy
+        return httpx.AsyncClient(**client_kwargs)
 
     def _initialize(self):
         """初始化大模型客户端"""
         # 初始化 OpenAI 客户端
         if settings.OPENAI_API_KEY:
             proxy = (settings.OPENAI_PROXY or "").strip() or None
-            client_kwargs: dict[str, Any] = {
-                "timeout": 60.0,
-                "limits": httpx.Limits(max_connections=100, max_keepalive_connections=20),
-                "trust_env": False,
-            }
-            if proxy:
-                if "proxy" in inspect.signature(httpx.AsyncClient.__init__).parameters:
-                    client_kwargs["proxy"] = proxy
-                else:
-                    client_kwargs["proxies"] = proxy
             self.openai_client = AsyncOpenAI(
                 api_key=settings.OPENAI_API_KEY,
                 base_url=settings.OPENAI_BASE_URL,
-                http_client=httpx.AsyncClient(**client_kwargs),
+                http_client=self._build_http_client(proxy=proxy, timeout=60.0),
             )
+            self._provider_clients[LLMProvider.OPENAI.value] = self.openai_client
             logger.info("OpenAI 客户端初始化成功")
         else:
             logger.warning("OpenAI API Key 未配置，部分功能可能不可用")
@@ -202,9 +210,108 @@ class LLMConfig:
                 )
         return embeddings
 
+    def _get_provider_client(self, provider: LLMProvider | str) -> AsyncOpenAI:
+        """Lazily obtain and cache a pooled AsyncOpenAI client for the given provider."""
+        provider_key = provider.value if isinstance(provider, LLMProvider) else str(provider).strip().lower()
+        if provider_key == LLMProvider.OPENAI.value:
+            if self.openai_client is not None:
+                return self.openai_client
+            cached = self._provider_clients.get(LLMProvider.OPENAI.value)
+            if cached is not None:
+                return cached
+            if not settings.OPENAI_API_KEY:
+                raise RuntimeError("OpenAI 客户端未初始化")
+            proxy = (settings.OPENAI_PROXY or "").strip() or None
+            client = AsyncOpenAI(
+                api_key=settings.OPENAI_API_KEY,
+                base_url=settings.OPENAI_BASE_URL,
+                http_client=self._build_http_client(proxy=proxy, timeout=60.0),
+            )
+            self._provider_clients[LLMProvider.OPENAI.value] = client
+            self.openai_client = client
+            return client
+        if provider_key == LLMProvider.DEEPSEEK.value:
+            cached = self._provider_clients.get(LLMProvider.DEEPSEEK.value)
+            if cached is not None:
+                return cached
+            if not settings.DEEPSEEK_API_KEY:
+                raise RuntimeError("DeepSeek API Key 未配置")
+            client = self._create_deepseek_client()
+            self._provider_clients[LLMProvider.DEEPSEEK.value] = client
+            return client
+        raise ValueError(f"不支持的 LLM 提供商: {provider}")
+
+    async def close(self) -> None:
+        """Close all pooled AsyncOpenAI / httpx.AsyncClient instances."""
+        clients: list[AsyncOpenAI] = list(self._provider_clients.values())
+        if self.openai_client is not None:
+            clients.append(self.openai_client)
+        self._provider_clients.clear()
+        self.openai_client = None
+
+        seen: set[int] = set()
+        for client in clients:
+            if id(client) in seen:
+                continue
+            seen.add(id(client))
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                await close_fn()
+
+    async def chat_completion_raw(
+        self,
+        *,
+        messages: Sequence[Mapping[str, Any]],
+        model: Optional[str] = None,
+        temperature: float = 0.2,
+        tools: Optional[Sequence[Mapping[str, Any]]] = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: Optional[bool] = None,
+        response_format: Optional[Mapping[str, Any]] = None,
+        request_reasoning: bool = False,
+        timeout_seconds: Optional[float] = None,
+    ) -> Any:
+        """Execute a chat completion and return the raw OpenAI ChatCompletionMessage."""
+        if request_reasoning and not self.supports_reasoning:
+            raise RuntimeError("reasoning was requested but no reasoning model is configured")
+
+        provider = settings.LLM_PROVIDER
+        selected_model = model or self.resolve_main_model(thinking=request_reasoning)
+
+        if provider == LLMProvider.ZHIPU:
+            if not settings.ZHIPU_API_KEY:
+                raise RuntimeError("智谱AI API Key 未配置")
+            raise NotImplementedError("智谱AI 聊天功能待实现")
+
+        client = self._get_provider_client(provider)
+        create_kwargs: dict[str, Any] = {
+            "model": selected_model,
+            "messages": [dict(message) for message in messages],
+            "temperature": temperature,
+        }
+        if tools:
+            create_kwargs["tools"] = [dict(tool) for tool in tools]
+            if tool_choice is not None:
+                create_kwargs["tool_choice"] = tool_choice
+            if parallel_tool_calls is not None:
+                create_kwargs["parallel_tool_calls"] = parallel_tool_calls
+        if response_format is not None:
+            create_kwargs["response_format"] = dict(response_format)
+
+        try:
+            coro = client.chat.completions.create(**create_kwargs)
+            response = await asyncio.wait_for(coro, timeout=timeout_seconds or 30.0)
+            return response.choices[0].message
+        except asyncio.TimeoutError:
+            logger.error("%s 聊天请求超时 (Circuit Breaker触发)", provider)
+            raise TimeoutError("大模型上游服务响应超时")
+        except Exception as e:
+            logger.error("%s 聊天请求失败: %s", provider, e)
+            raise
+
     async def chat_completion(
         self,
-        messages: list[Dict[str, str]],
+        messages: list[Dict[str, Any]],
         model: Optional[str] = None,
         temperature: float = 0.7,
         request_reasoning: bool = False,
@@ -224,33 +331,57 @@ class LLMConfig:
             模型响应文本
         """
         provider = settings.LLM_PROVIDER
-        selected_model = model
-        if request_reasoning:
-            if not self.supports_reasoning:
-                raise RuntimeError("reasoning was requested but no reasoning model is configured")
-        if selected_model is None:
-            selected_model = self.resolve_main_model(thinking=request_reasoning)
+        if request_reasoning and not self.supports_reasoning:
+            raise RuntimeError("reasoning was requested but no reasoning model is configured")
+        selected_model = model if model is not None else self.resolve_main_model(thinking=request_reasoning)
 
-        if provider == LLMProvider.OPENAI:
-            return await self._openai_chat_completion(
-                messages,
-                selected_model,
-                temperature,
-                timeout_seconds=timeout_seconds,
-                **kwargs,
-            )
-        elif provider == LLMProvider.ZHIPU:
+        if provider == LLMProvider.ZHIPU:
             return await self._zhipu_chat_completion(messages, selected_model, temperature, **kwargs)
-        elif provider == LLMProvider.DEEPSEEK:
-            return await self._deepseek_chat_completion(
-                messages,
-                selected_model,
-                temperature,
+
+        tools = kwargs.pop("tools", None)
+        tool_choice = kwargs.pop("tool_choice", None)
+        parallel_tool_calls = kwargs.pop("parallel_tool_calls", None)
+        response_format = kwargs.pop("response_format", None)
+        if not kwargs:
+            message = await self.chat_completion_raw(
+                messages=messages,
+                model=selected_model,
+                temperature=temperature,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
+                response_format=response_format,
+                request_reasoning=request_reasoning,
                 timeout_seconds=timeout_seconds,
-                **kwargs,
             )
-        else:
-            raise ValueError(f"不支持的 LLM 提供商: {provider}")
+            return message.content or ""
+
+        client = self._get_provider_client(provider)
+        extra_kwargs = dict(kwargs)
+        if tools:
+            extra_kwargs["tools"] = [dict(t) for t in tools]
+            if tool_choice is not None:
+                extra_kwargs["tool_choice"] = tool_choice
+            if parallel_tool_calls is not None:
+                extra_kwargs["parallel_tool_calls"] = parallel_tool_calls
+        if response_format is not None:
+            extra_kwargs["response_format"] = dict(response_format)
+
+        try:
+            coro = client.chat.completions.create(
+                model=selected_model,
+                messages=[dict(m) for m in messages],
+                temperature=temperature,
+                **extra_kwargs,
+            )
+            response = await asyncio.wait_for(coro, timeout=timeout_seconds or 30.0)
+            return response.choices[0].message.content
+        except asyncio.TimeoutError:
+            logger.error("%s 聊天请求超时 (Circuit Breaker触发)", provider)
+            raise TimeoutError("大模型上游服务响应超时")
+        except Exception as e:
+            logger.error("%s 聊天请求失败: %s", provider, e)
+            raise
 
     async def _openai_chat_completion(
         self,
@@ -261,15 +392,13 @@ class LLMConfig:
         **kwargs
     ) -> str:
         """OpenAI 聊天补全"""
-        if not self.openai_client:
-            raise RuntimeError("OpenAI 客户端未初始化")
-
+        client = self._get_provider_client(LLMProvider.OPENAI)
         try:
-            coro = self.openai_client.chat.completions.create(
+            coro = client.chat.completions.create(
                 model=model or settings.OPENAI_MODEL,
                 messages=messages,
                 temperature=temperature,
-                **kwargs
+                **kwargs,
             )
             response = await asyncio.wait_for(coro, timeout=timeout_seconds or 30.0)
             return response.choices[0].message.content
@@ -304,17 +433,13 @@ class LLMConfig:
         **kwargs
     ) -> str:
         """DeepSeek 聊天补全"""
-        if not settings.DEEPSEEK_API_KEY:
-            raise RuntimeError("DeepSeek API Key 未配置")
-
-        # DeepSeek 使用 OpenAI 兼容接口
-        client = self._create_deepseek_client()
+        client = self._get_provider_client(LLMProvider.DEEPSEEK)
         try:
             coro = client.chat.completions.create(
                 model=model or settings.DEEPSEEK_MODEL,
                 messages=messages,
                 temperature=temperature,
-                **kwargs
+                **kwargs,
             )
             response = await asyncio.wait_for(coro, timeout=timeout_seconds or 30.0)
             return response.choices[0].message.content
@@ -324,23 +449,15 @@ class LLMConfig:
         except Exception as e:
             logger.error(f"DeepSeek 聊天请求失败: {e}")
             raise
-        finally:
-            await client.close()
 
     @staticmethod
     def _create_deepseek_client() -> AsyncOpenAI:
         """Use an explicit optional proxy; ignore broken ambient proxy variables."""
         proxy = (settings.DEEPSEEK_PROXY or "").strip() or None
-        client_kwargs: dict[str, Any] = {
-            "trust_env": False,
-            "timeout": httpx.Timeout(60.0, connect=10.0),
-        }
-        if proxy:
-            if "proxy" in inspect.signature(httpx.AsyncClient.__init__).parameters:
-                client_kwargs["proxy"] = proxy
-            else:
-                client_kwargs["proxies"] = proxy
-        http_client = httpx.AsyncClient(**client_kwargs)
+        http_client = LLMConfig._build_http_client(
+            proxy=proxy,
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        )
         return AsyncOpenAI(
             api_key=settings.DEEPSEEK_API_KEY,
             base_url="https://api.deepseek.com",
@@ -349,51 +466,44 @@ class LLMConfig:
 
     async def stream_chat_completion(
         self,
-        messages: list[Dict[str, str]],
+        messages: list[Dict[str, Any]],
         model: Optional[str] = None,
         temperature: float = 0.7,
+        request_reasoning: bool = False,
+        timeout_seconds: Optional[float] = None,
         **kwargs
     ) -> AsyncGenerator[str, None]:
         """
         流式聊天补全接口
         """
+        if request_reasoning and not self.supports_reasoning:
+            raise RuntimeError("reasoning was requested but no reasoning model is configured")
+
         provider = settings.LLM_PROVIDER
-        if provider == LLMProvider.OPENAI:
-            client = self.openai_client
-            target_model = model or settings.OPENAI_MODEL
-        elif provider == LLMProvider.DEEPSEEK:
-            if not settings.DEEPSEEK_API_KEY:
-                raise RuntimeError("DeepSeek API Key 未配置")
-            client = self._create_deepseek_client()
-            close_client = True
-            target_model = model or settings.DEEPSEEK_MODEL
-        else:
+        if provider not in (LLMProvider.OPENAI, LLMProvider.DEEPSEEK):
             raise ValueError(f"流式输出尚未支持 LLM 提供商: {provider}")
 
-        if provider == LLMProvider.OPENAI:
-            close_client = False
-            
-        if not client:
-            raise RuntimeError(f"{provider} 客户端未初始化")
+        target_model = model or self.resolve_main_model(thinking=request_reasoning)
+        client = self._get_provider_client(provider)
 
         try:
-            # 开启 stream=True
-            response_stream = await client.chat.completions.create(
+            coro = client.chat.completions.create(
                 model=target_model,
-                messages=messages,
+                messages=[dict(m) for m in messages],
                 temperature=temperature,
                 stream=True,
-                **kwargs
+                **kwargs,
             )
+            response_stream = await asyncio.wait_for(coro, timeout=timeout_seconds or 30.0)
             async for chunk in response_stream:
                 if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
                     yield chunk.choices[0].delta.content
+        except asyncio.TimeoutError:
+            logger.error("流式聊天请求超时 (Circuit Breaker触发)")
+            raise TimeoutError("大模型上游服务响应超时")
         except Exception as e:
             logger.error(f"流式聊天请求失败: {e}")
-            yield f"\n[后台报错: 流式输出异常 {str(e)}]"
-        finally:
-            if close_client:
-                await client.close()
+            raise
 
 
 # 全局 LLM 配置实例

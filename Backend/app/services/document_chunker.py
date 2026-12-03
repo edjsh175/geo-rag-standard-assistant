@@ -362,6 +362,19 @@ class DocumentChunker:
                 blocks.append(text)
         return blocks
 
+    _PLAIN_BOUNDARIES: tuple[str, ...] = (
+        "\n\n",
+        "\n",
+        "。",
+        "！",
+        "？",
+        "；",
+        ". ",
+        "! ",
+        "? ",
+        "; ",
+    )
+
     def _split_plain(self, text: str, header_path: str | None) -> list[DocumentChunk]:
         header_line = ""
         body = text
@@ -376,13 +389,27 @@ class DocumentChunker:
         chunks: list[DocumentChunk] = []
         start = 0
         while start < len(body):
-            end = min(len(body), start + available)
-            content = f"{prefix}{body[start:end]}".strip()
-            if content:
+            raw_end = min(len(body), start + available)
+            end = raw_end
+            if raw_end < len(body):
+                min_cut = start + int(available * 0.6)
+                best_cut: int | None = None
+                for sep in self._PLAIN_BOUNDARIES:
+                    idx = body.rfind(sep, min_cut, raw_end)
+                    if idx != -1:
+                        candidate = idx + len(sep)
+                        if best_cut is None or candidate > best_cut:
+                            best_cut = candidate
+                if best_cut is not None and best_cut > start:
+                    end = best_cut
+
+            segment = body[start:end]
+            content = f"{prefix}{segment}".strip()
+            if segment.strip() and content:
                 chunks.append(DocumentChunk(content=content, header_path=header_path))
             if end >= len(body):
                 break
-            start = end - overlap
+            start = max(start + 1, end - overlap)
         return chunks
 
     @staticmethod

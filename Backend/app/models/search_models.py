@@ -153,7 +153,7 @@ class SearchRequest(BaseModel):
 
     query: str = Field(..., min_length=1, max_length=1000, description="Search query.")
     top_k: int = Field(10, ge=1, le=100, description="Maximum number of results.")
-    threshold: float = Field(0.7, ge=0, le=1, description="Similarity threshold.")
+    threshold: float = Field(0.35, ge=0, le=1, description="Similarity threshold.")
     spatial_filter: Optional[SpatialFilter] = Field(None, description="Optional spatial filter.")
     metadata_filter: Optional[MetadataFilter] = Field(None, description="Optional metadata filter.")
     use_rerank: bool = Field(True, description="Whether to rerank results.")
@@ -167,6 +167,10 @@ class SearchRequest(BaseModel):
     reviewer_enabled: bool = Field(
         False,
         description="Whether to run the optional grounding reviewer for this request.",
+    )
+    compliance_mode: bool = Field(
+        False,
+        description="Enable strict standard-driven compliance mode (requires evidence grounding for buffer/setback operations).",
     )
     thinking: Optional[bool] = Field(
         None,

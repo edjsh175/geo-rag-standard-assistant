@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 from typing import Any, Awaitable, Callable, Mapping
 from uuid import uuid4
 
@@ -16,6 +17,8 @@ from app.services.agent.reviewer import (
     validate_answer_repair_draft,
 )
 from app.services.agent.stage_policy import LLMStagePolicy
+
+logger = logging.getLogger(__name__)
 
 
 AppendEvent = Callable[[AgentEvent], Awaitable[None]]
@@ -113,7 +116,22 @@ class ReviewerPipeline:
             review = await self.reviewer.review(
                 **supported_kwargs(self.reviewer.review, reviewer_kwargs)
             )
-        except TimeoutError:
+        except TimeoutError as exc:
+            logger.warning("Reviewer attempt 1 timed out (session=%s turn=%s): %s", session_id, turn_id, exc)
+            await append_event(
+                AgentEvent(
+                    event_type="review_failure_audited",
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    trace_id=trace_id,
+                    payload={
+                        "review_id": review_id,
+                        "stage": "review_1",
+                        "error_type": type(exc).__name__,
+                        "error_detail": str(exc)[:500],
+                    },
+                )
+            )
             await append_event(
                 AgentEvent(
                     event_type="review_completed",
@@ -134,6 +152,21 @@ class ReviewerPipeline:
                 message="Agent 运行达到资源保护上限，未发布答案。",
             )
         except Exception as exc:
+            logger.warning("Reviewer attempt 1 failed (session=%s turn=%s): %s", session_id, turn_id, exc)
+            await append_event(
+                AgentEvent(
+                    event_type="review_failure_audited",
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    trace_id=trace_id,
+                    payload={
+                        "review_id": review_id,
+                        "stage": "review_1",
+                        "error_type": type(exc).__name__,
+                        "error_detail": str(exc)[:500],
+                    },
+                )
+            )
             await append_event(
                 AgentEvent(
                     event_type="review_completed",
@@ -221,15 +254,90 @@ class ReviewerPipeline:
                         repair_kwargs,
                     )
                 )
-            except AnswerGenerationError:
+            except TimeoutError as exc:
+                logger.warning("Answer repair timed out (session=%s turn=%s): %s", session_id, turn_id, exc)
+                await append_event(
+                    AgentEvent(
+                        event_type="review_failure_audited",
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        trace_id=trace_id,
+                        payload={
+                            "stage": "answer_repair",
+                            "error_type": type(exc).__name__,
+                            "error_detail": str(exc)[:500],
+                        },
+                    )
+                )
+                await append_event(
+                    AgentEvent(
+                        event_type="answer_repair_completed",
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        trace_id=trace_id,
+                        payload={
+                            "outcome": "failed",
+                            "error": safe_error("REPAIR_MODEL_FAILED"),
+                        },
+                    )
+                )
+                return ReviewerPipelineOutcome(
+                    answer=answer,
+                    review=review,
+                    terminal_state="resource_fuse",
+                    message="Agent 运行达到资源保护上限，未发布答案。",
+                )
+            except AnswerGenerationError as exc:
+                logger.warning("Answer repair protocol invalid (session=%s turn=%s): %s", session_id, turn_id, exc)
+                await append_event(
+                    AgentEvent(
+                        event_type="review_failure_audited",
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        trace_id=trace_id,
+                        payload={
+                            "stage": "answer_repair",
+                            "error_type": type(exc).__name__,
+                            "error_detail": str(exc)[:500],
+                        },
+                    )
+                )
                 repair_failure_code = "REPAIR_PROTOCOL_INVALID"
-            except Exception:
+            except Exception as exc:
+                logger.warning("Answer repair model failed (session=%s turn=%s): %s", session_id, turn_id, exc)
+                await append_event(
+                    AgentEvent(
+                        event_type="review_failure_audited",
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        trace_id=trace_id,
+                        payload={
+                            "stage": "answer_repair",
+                            "error_type": type(exc).__name__,
+                            "error_detail": str(exc)[:500],
+                        },
+                    )
+                )
                 repair_failure_code = "REPAIR_MODEL_FAILED"
 
             if repair_failure_code is None:
                 try:
                     validate_answer_repair_draft(answer, answer_v2, repair_scope)
-                except Exception:
+                except Exception as exc:
+                    logger.warning("Answer repair contract violation (session=%s turn=%s): %s", session_id, turn_id, exc)
+                    await append_event(
+                        AgentEvent(
+                            event_type="review_failure_audited",
+                            session_id=session_id,
+                            turn_id=turn_id,
+                            trace_id=trace_id,
+                            payload={
+                                "stage": "answer_repair_contract",
+                                "error_type": type(exc).__name__,
+                                "error_detail": str(exc)[:500],
+                            },
+                        )
+                    )
                     repair_failure_code = "REPAIR_CONTRACT_VIOLATION"
 
             if repair_failure_code is None:
@@ -267,7 +375,69 @@ class ReviewerPipeline:
                         review_2 = await self.reviewer.review(
                             **supported_kwargs(self.reviewer.review, reviewer_2_kwargs)
                         )
-                    except Exception:
+                    except TimeoutError as exc:
+                        logger.warning("Reviewer attempt 2 timed out (session=%s turn=%s): %s", session_id, turn_id, exc)
+                        await append_event(
+                            AgentEvent(
+                                event_type="review_failure_audited",
+                                session_id=session_id,
+                                turn_id=turn_id,
+                                trace_id=trace_id,
+                                payload={
+                                    "review_id": review_id_2,
+                                    "stage": "review_2",
+                                    "error_type": type(exc).__name__,
+                                    "error_detail": str(exc)[:500],
+                                },
+                            )
+                        )
+                        await append_event(
+                            AgentEvent(
+                                event_type="review_completed",
+                                session_id=session_id,
+                                turn_id=turn_id,
+                                trace_id=trace_id,
+                                payload={
+                                    "review_id": review_id_2,
+                                    "attempt": 2,
+                                    "error": safe_error("REVIEW2_FAILED"),
+                                },
+                            )
+                        )
+                        await append_event(
+                            AgentEvent(
+                                event_type="answer_repair_completed",
+                                session_id=session_id,
+                                turn_id=turn_id,
+                                trace_id=trace_id,
+                                payload={
+                                    "outcome": "failed",
+                                    "error": safe_error("REVIEW2_FAILED"),
+                                },
+                            )
+                        )
+                        return ReviewerPipelineOutcome(
+                            answer=answer,
+                            review=review,
+                            terminal_state="resource_fuse",
+                            message="Agent 运行达到资源保护上限，未发布答案。",
+                        )
+                    except Exception as exc:
+                        logger.warning("Reviewer attempt 2 failed (session=%s turn=%s): %s", session_id, turn_id, exc)
+                        await append_event(
+                            AgentEvent(
+                                event_type="review_failure_audited",
+                                session_id=session_id,
+                                turn_id=turn_id,
+                                trace_id=trace_id,
+                                payload={
+                                    "review_id": review_id_2,
+                                    "stage": "review_2",
+                                    "error_type": type(exc).__name__,
+                                    "error_detail": str(exc)[:500],
+                                },
+                            )
+                        )
                         await append_event(
                             AgentEvent(
                                 event_type="review_completed",
@@ -310,7 +480,28 @@ class ReviewerPipeline:
                         repaired_ok = True
                     else:
                         repair_failure_code = "REVIEW2_REJECTED"
-                except Exception:
+                except TimeoutError as exc:
+                    logger.warning("Review 2 stage timed out (session=%s turn=%s): %s", session_id, turn_id, exc)
+                    await append_event(
+                        AgentEvent(
+                            event_type="review_failure_audited",
+                            session_id=session_id,
+                            turn_id=turn_id,
+                            trace_id=trace_id,
+                            payload={
+                                "stage": "review_2",
+                                "error_type": type(exc).__name__,
+                                "error_detail": str(exc)[:500],
+                            },
+                        )
+                    )
+                    return ReviewerPipelineOutcome(
+                        answer=answer,
+                        review=review,
+                        terminal_state="resource_fuse",
+                        message="Agent 运行达到资源保护上限，未发布答案。",
+                    )
+                except Exception as exc:
                     if repair_failure_code is None:
                         repair_failure_code = "REVIEW2_FAILED"
 

@@ -14,13 +14,16 @@ const rgba = (hex: string, opacity: number) => {
 const styleFunction = (style: VectorStyle) => {
   const stroke = new Stroke({ color: rgba(style.stroke.color, style.stroke.opacity), width: style.stroke.width });
   const fill = new Fill({ color: rgba(style.fill.color, style.fill.opacity) });
-  const point = new Style({ image: new CircleStyle({ radius: style.radius, fill, stroke }) });
+  const image = new CircleStyle({ radius: style.radius, fill, stroke });
+  const point = new Style({ image });
   const line = new Style({ stroke });
   const polygon = new Style({ stroke, fill });
+  const geometryCollection = new Style({ image, stroke, fill });
   return (feature: import('ol/Feature').default) => {
     const type = feature.getGeometry()?.getType();
     if (type === 'Point' || type === 'MultiPoint') return point;
     if (type === 'LineString' || type === 'MultiLineString') return line;
+    if (type === 'GeometryCollection') return geometryCollection;
     return polygon;
   };
 };

@@ -24,7 +24,7 @@ def test_uploaded_document_vector_search_matches_halfvec_index_expression() -> N
 
 def test_non_docker_docs_are_the_primary_runtime_contract() -> None:
     readme = (ROOT.parent / "README.md").read_text(encoding="utf-8")
-    deploy = (ROOT.parent / "docs" / "DEPLOY.md").read_text(encoding="utf-8")
+    deploy = (ROOT.parent / "docs" / "ops" / "DEPLOY.md").read_text(encoding="utf-8")
     root_env_example = (ROOT.parent / ".env.example").read_text(encoding="utf-8")
 
     assert "### Non-Docker local development" in readme

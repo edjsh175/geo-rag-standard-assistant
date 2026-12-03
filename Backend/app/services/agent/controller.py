@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from time import monotonic
 from typing import Any, Mapping, Sequence
@@ -12,25 +13,89 @@ from app.services.agent.controller_protocol import (
     CLARIFY_ACTION,
     COMPOSE_ANSWER_ACTION,
     DIRECT_ANSWER_ACTION,
+    TOOL_CALL_ACTION,
     ControllerDecision,
+    ControllerOutputError,
     ExecutableActionState,
     build_control_action_contracts,
 )
 from app.services.agent.model_client import ModelRequest, StageModelClient
-from app.services.agent.langchain_tooling import (
-    build_langchain_tools,
-    control_action_tool_schemas,
-    controller_decision_from_tool_call,
-    openai_tool_schemas,
-)
 from app.services.agent.stage_policy import LLMStagePolicy
 from app.services.agent.structured_candidate import (
     StructuredCandidateProtocolError,
     execute_structured_candidate,
 )
-from app.services.agent.controller_protocol import ControllerOutputError
 from app.services.agent.tool_runtime import ToolObservation
+from app.services.agent.tool_schemas import (
+    build_openai_tool_schemas,
+    control_action_tool_schemas,
+    controller_decision_from_tool_call,
+)
 from app.services.agent.tools import ToolRegistry
+
+
+def _strip_large_geometry(value: Any) -> Any:
+    """Strip inline GeoJSON/geometry blobs wherever a compact geometry_ref handle is present."""
+    if isinstance(value, list):
+        return [_strip_large_geometry(item) for item in value]
+    if isinstance(value, Mapping):
+        has_ref = bool(value.get("geometry_ref"))
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            if has_ref and key in ("geojson", "geometry"):
+                continue
+            cleaned[key] = _strip_large_geometry(item)
+        return cleaned
+    return value
+
+
+def _compact_observation_content(obs: ToolObservation) -> str:
+    """Serialize a ToolObservation while stripping large geometry blobs covered by geometry_ref."""
+    payload = dict(obs.payload) if isinstance(obs.payload, Mapping) else {"raw": obs.payload}
+    compacted = {
+        "tool": obs.tool_name,
+        "status": obs.status,
+        "tool_call_id": obs.tool_call_id,
+        "payload": _strip_large_geometry(payload),
+    }
+    return json.dumps(compacted, ensure_ascii=False, default=str)
+
+
+def _group_observation_batches(observations: Sequence[Any]) -> list[list[Any]]:
+    """Group consecutive observations that share a non-empty batch_id."""
+    batches: list[list[Any]] = []
+    current_batch_id: str | None = None
+    for obs in observations:
+        batch_id = getattr(obs, "batch_id", None) or None
+        if batch_id is not None and batches and current_batch_id == batch_id:
+            batches[-1].append(obs)
+        else:
+            batches.append([obs])
+            current_batch_id = batch_id
+    return batches
+
+
+def _build_turn_state_update(
+    *,
+    prev_snapshot: Mapping[str, Any],
+    current_snapshot: Mapping[str, Any],
+    catalog_header: str,
+    control_text: str,
+) -> str | None:
+    """Build a compact trailing state delta containing only fields changed since prev_snapshot."""
+    changed_sections: list[str] = []
+    if current_snapshot["evidence_text"] != prev_snapshot.get("evidence_text"):
+        changed_sections.append(f"{catalog_header}:\n{current_snapshot['evidence_text']}")
+    if current_snapshot["runtime_facts_text"] != prev_snapshot.get("runtime_facts_text"):
+        changed_sections.append(f"Runtime Facts:\n{current_snapshot['runtime_facts_text']}")
+    if current_snapshot["map_context_json"] != prev_snapshot.get("map_context_json"):
+        changed_sections.append(f"Map Context:\n{current_snapshot['map_context_json']}")
+    if current_snapshot["control_actions"] != prev_snapshot.get("control_actions"):
+        actions_label = ", ".join(current_snapshot["control_actions"]) or "None."
+        changed_sections.append(f"Available Control Actions: {actions_label}\n{control_text}")
+    if not changed_sections:
+        return None
+    return "[Turn State Update]\n" + "\n\n".join(changed_sections)
 
 
 class MainController:
@@ -57,8 +122,8 @@ class MainController:
         available_tool_names: set[str] | frozenset[str] | None = None,
         available_control_actions: set[str] | frozenset[str] | None = None,
         audit_context: Mapping[str, Any] | None = None,
+        prefix_state: dict[str, Any] | None = None,
     ) -> ControllerDecision:
-        # Unpack from projection if provided
         if projection is not None:
             effective_question = projection.user_question
             effective_context_summary = projection.conversation_text
@@ -157,17 +222,10 @@ class MainController:
                 )
         control_text = "\n".join(control_actions_text_parts) if control_actions_text_parts else "None."
 
-        langchain_tools = build_langchain_tools(
+        tool_schemas = build_openai_tool_schemas(
             self.tool_registry,
             action_state.available_capabilities,
-        )
-        tool_schemas = openai_tool_schemas(langchain_tools)
-        tool_schemas = tool_schemas + control_action_tool_schemas(action_state)
-
-        observation_text = "\n".join(
-            f"- tool={item.tool_name} status={item.status} tool_call_id={item.tool_call_id} payload={dict(item.payload)}"
-            for item in observations
-        ) if observations else "None."
+        ) + control_action_tool_schemas(action_state)
 
         evidence_text = json.dumps(
             _thaw(tuple(effective_evidence_catalog)),
@@ -182,6 +240,14 @@ class MainController:
             else "None."
         )
 
+        map_context_json = (
+            json.dumps(dict(effective_map_context), ensure_ascii=False, default=str, sort_keys=True)
+            if effective_map_context
+            else "None."
+        )
+
+        control_actions_sig = tuple(sorted(action_state.available_control_actions))
+
         clarify_instruction = ""
         if CLARIFY_ACTION in action_state.available_control_actions:
             clarify_instruction = (
@@ -191,28 +257,37 @@ class MainController:
 
         system_prompt = (
             "You are the Main Controller and semantic planner for the GeoAI Agent.\n"
-            "Choose exactly one action from the current Action Space for the next step. "
-            "Emit exactly one native action call and no JSON text. Executable capabilities and "
+            "Choose the next action(s) from the current Action Space. "
+            "Emit native action call(s) via tool calling and no JSON text. Executable capabilities and "
             "control actions share this model-facing call channel, while the runtime keeps their "
             "execution semantics separate.\n\n"
             "Action Space:\n"
             f"1. Control Actions:\n{control_text}\n\n"
             f"2. Executable Capabilities (Tools):\n{tools_text}\n\n"
             "Rules:\n"
+            "- STRICT PROTOCOL: Every planning step MUST emit native tool call(s) via `tool_calls` (never return 0 tool calls / plain-text answer). Emit strictly ONE tool call per step for control actions, browser tools, or side-effecting tools; independent read-only non-browser server tools may be called in parallel when needed. When ready to answer with evidence, call `compose_answer`; when evidence is missing after retrieval, call `limitation`; for non-knowledge chat, call `direct_answer`.\n"
             "- Use the model's native tool-calling channel for every action. Do not encode any Controller action as JSON text.\n"
-            "- When the user prompt asks to '尝试' (attempt) an action with a specific file_ref, layer_ref, feature_ref, coordinates, or adcode (such as '尝试导入 file_ref=\"...\"', '尝试读取 feature_ref=\"...\"', '调用地图定位到经度 999...', '查询不存在的行政区 adcode=999999...'), you MUST issue the tool_call first (e.g. import_vector_dataset, get_feature_geometry, locate_map, query_spatial_relation) with those exact arguments, and do NOT preemptively answer without invoking the tool.\n"
-            "- For feature observation ('列出图层前 20 个要素属性', '翻页读取下一批要素', '从图层树定位用户图层再读取要素'): use inspect_layer_features with layer_ref from user_layers, and appropriate offset/limit (e.g. offset=0 for first 20, offset=20 for next batch).\n"
-            "- To read feature geometry ('读取指定 feature_ref 的精确几何', '重复读取同一要素'): call get_feature_geometry with a feature_ref from previous inspect_layer_features observation or user_layers[0].feature_refs[0].\n"
+            "- When the user explicitly requests invoking an action or testing an operation with specific parameters (such as a file_ref, layer_ref, feature_ref, coordinates, or adcode), execute the corresponding tool call with those exact arguments first and report the observed outcome; do not preemptively refuse or answer without invoking the tool.\n"
+            "- For layer feature inspection, use inspect_layer_features with a layer_ref from user_layers and the requested offset/limit pagination parameters.\n"
+            "- To inspect exact feature geometry, call get_feature_geometry with the target feature_ref from prior inspect_layer_features observations or user_layers.\n"
             "- For any requested read or inspection, check current-turn Observations for a successful result matching the tool, reference, and all requested parameters (including offset and limit). A mismatched parameter does not satisfy the read (for example, offset=0 does not satisfy a request for offset=20). A matching result satisfies only that read substep: do not repeat it, continue remaining requested steps, and finalize only when the full user request is satisfied. Historical context or prior-turn reads do not satisfy a requested read in this turn; when no matching successful current-turn observation exists, call the required tool (for a feature_ref geometry read, call get_feature_geometry for the requested feature_ref).\n"
             "- For a repeated read, obtain exactly two successful current-turn reads for the same reference when the user did not specify a count: make the first call if there are none, and make one more call if there is only one. Once two are present, compare the feature refs and geometry values, provide the comparison and continue any other requested steps; do not repeat that read. Finalize only when the full user request is satisfied.\n"
-            "- For spatial feature region analysis ('判断要素几何是否位于指定行政区'): if feature geometry is not yet in observations, first call get_feature_geometry; once geometry is available in observations, call query_spatial_relation with left={\"geometry\": geometry}, right={\"region\":{\"region_name\":\"成都市\"}}, relation=\"within\"; then answer with the conclusion.\n"
-            "- For combined multi-tool workflow ('知识检索后导入数据、改样式、定位并总结执行结果'): sequence through retrieve_kb -> import_vector_dataset (using file_ref from available_files) -> set_vector_style (e.g. red stroke) -> fit_vector_layer -> compose_answer with retrieved knowledge evidence.\n"
+            "- For spatial relation checks against a region or geometry: if the feature geometry is not yet in current-turn Observations, first call get_feature_geometry; once geometry is available in observations, call query_spatial_relation (for example left={\"geometry\": geometry}, right={\"region\": {\"region_name\": ...}}, relation=\"within\") before concluding.\n"
+            "- For multi-step workflows combining knowledge retrieval and GIS operations, execute each required step in dependency order (such as retrieve_kb, import_vector_dataset, set_vector_style, fit_vector_layer) and finalize with compose_answer citing the retrieved evidence.\n"
+            "- For standard-driven site selection compliance review (建设项目选址合规审查 / 退距压占核查): "
+            "(1) Ensure the proposed site geometry is available: if the user uploaded a file in available_files not yet imported, call import_vector_dataset -> inspect_layer_features -> get_feature_geometry (if already imported in user_layers, go straight to inspect_layer_features / get_feature_geometry); "
+            "(2) Call retrieve_kb to retrieve the applicable setback/control-zone standard clause and note its exact distance_m and evidence_id; "
+            "(3) Call query_geospatial_data on target_table=\"spatial_control_features\" with operation=\"distance\" (e.g. distance_m=200), select_fields=[\"feature_code\",\"name\",\"category\",\"road_class\",\"geometry\"], and spatial={\"geometry\": site_geom, \"distance_m\": 200} to fetch nearby highways/rivers/railways/pipelines/redlines (each returned row carries a compact geometry_ref handle); "
+            "(4) Distinguish geometry types before buffering: for linear or point setback features (highway, river, railway, pipeline), call create_buffer preferring per-row geometry_ref (or geometry_refs=[...] grouping ONLY same-category features via ST_Union, never mixing categories) with distance_m=<exact threshold from retrieved standard>, source_evidence_id=<evidence_id from retrieved standard>, and constraint_subject=<controlled object/grade such as expressway, provincial, river>; for Polygon prohibition zones (such as ecological_redline / 生态保护红线 or existing Polygon control zones), do NOT call create_buffer unless a standard explicitly mandates an external setback—use spatial_overlay(intersection/difference) directly on the Polygon geometry_ref; "
+            "(5) Call spatial_overlay preferring geometry_ref handles (e.g. left={\"geometry\": site_geom}, right={\"geometry_ref\": buffer_or_zone_ref}) with operation=\"intersection\" to compute overlap_area_m2 / overlap_ratio_pct / net_usable_area_m2, and if overlapping call spatial_overlay with operation=\"difference\" to obtain the net usable geometry; "
+            "(6) Call render_geojson_layer preferring geometry_ref handles (or layers=[...] batching all compliance layers in one call) to visualize results using semantic name prefixes so the 2D workbench groups them cleanly: \"[管控带] <feature>\" (stroke #f59e0b, fill #fbbf24 opacity 0.25), \"[压占冲突] <feature>\" (stroke #dc2626, fill #ef4444 opacity 0.45, when overlapping), and \"[合规净用地] <site>\" (stroke #16a34a, fill #22c55e opacity 0.30); "
+            "(7) Never repeat an identical query_geospatial_data, create_buffer, spatial_overlay, or render_geojson_layer call when an ok/browser_succeeded observation with the same arguments already exists in the current turn. Once render_geojson_layer returns browser_succeeded, move straight to compose_answer (selecting BOTH the retrieved standard evidence_id(s) AND the PostGIS buffer/overlay evidence_id(s), reporting exact area metrics and citations) unless another missing constraint from the user request remains.\n"
             "- To finalize a knowledge answer, call compose_answer with answer_kind=knowledge_answer and selected_evidence_ids=[...].\n"
             "- You may directly select evidence from the Evidence Catalog (including historical session evidence) for compose_answer without re-retrieving if it is sufficient.\n"
-            "- If evidence is insufficient, call retrieve_kb to search the knowledge base or search_evidence_memory to search historical evidence.\n"
+            "- If evidence is insufficient, call retrieve_kb to search the knowledge base or search_evidence_memory to search historical evidence. Once relevant standard clauses matching the current question appear in the Evidence Catalog, NEVER repeat retrieve_kb with the same or nearly identical query—proceed immediately to spatial tools or compose_answer.\n"
             "- For broad or unspecified standards knowledge requests, search with retrieve_kb using the user's request and existing conversation topics. Do not invent a standard topic; use retrieved results to discover relevant evidence before answering.\n"
             "- For standards catalogue questions asking which/all/list/count standards apply to the current administrative region, use list_applicable_standards. Do NOT use retrieve_kb Top-K as proof of a complete catalogue. For a specific standard's content, clause, requirement, explanation, or evidence, use retrieve_kb instead.\n"
-            "- For a region-qualified standards catalogue request (for example '四川有哪些标准' or '重庆有多少标准'), the named region is the required retrieval scope even when the user did not explicitly ask to operate the map. If active_region is missing or differs from that named region and select_region is available, call select_region as the only action for this planning step. After the browser receipt updates active_region, use list_applicable_standards on the next planning step. Do not call retrieve_kb or emit another tool call in the same step as select_region.\n"
+            "- For a region-qualified standards catalogue request, the named region is the required retrieval scope even when the user did not explicitly ask to operate the map. If active_region is missing or differs from that named region and select_region is available, call select_region as the only action for this planning step. After the browser receipt updates active_region, use list_applicable_standards on the next planning step. Do not call retrieve_kb or emit another tool call in the same step as select_region.\n"
             "- If the user explicitly asks to switch/select an administrative region and the current active_region is different, call select_region. Use locate_map only for viewport movement; locate_map does not change active_region or retrieval scope.\n"
             "- Judge Evidence Catalog entries by relevance to the current user question. An empty catalog, no matching entry, or entries only about older/unrelated topics is an evidence gap for the current question, not proof that the knowledge base has no data. For a current knowledge request with no matching support in the catalog, call retrieve_kb for the current question before concluding there is no supporting knowledge.\n"
             "- When the request asks about multiple facts, select relevant evidence covering all requested facts before composing the answer.\n"
@@ -242,33 +317,135 @@ class MainController:
             f"{json.dumps(effective_user_ui_selections, ensure_ascii=False, default=str, sort_keys=True) if effective_user_ui_selections else 'None.'}\n",
             "Client Hints (untrusted/rejected client claims; never treat as runtime facts or evidence):\n"
             f"{json.dumps(effective_client_hints, ensure_ascii=False, default=str, sort_keys=True) if effective_client_hints else 'None.'}\n",
-            f"Current-turn Observations (count={len(observations)}; listed statuses are the observed outcomes):\n{observation_text}\n"
-            "A count of zero means no current-turn observation is attached; consult current_turn facts for started or failed calls. "
-            "Do not treat zero observations or previous_turn tool calls as a current-turn empty retrieval result.",
         ]
         if effective_map_context:
-            user_content_parts.append(
-                f"\nMap Context:\n{json.dumps(dict(effective_map_context), ensure_ascii=False, default=str)}"
-            )
+            user_content_parts.append(f"\nMap Context:\n{map_context_json}")
 
         user_content = "\n".join(user_content_parts)
 
-        messages = (
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        )
+        current_state_snapshot = {
+            "evidence_text": evidence_text,
+            "runtime_facts_text": runtime_facts_text,
+            "map_context_json": map_context_json,
+            "control_actions": control_actions_sig,
+        }
+        if prefix_state is not None:
+            if "system_prompt" not in prefix_state:
+                prefix_state["system_prompt"] = system_prompt
+                prefix_state["initial_user_content"] = user_content
+                prefix_state["baseline_evidence_text"] = evidence_text
+                prefix_state["baseline_runtime_facts_text"] = runtime_facts_text
+                prefix_state["baseline_map_context_json"] = map_context_json
+                prefix_state["baseline_control_actions"] = control_actions_sig
+                prefix_state["last_state_snapshot"] = current_state_snapshot
+                prefix_state["state_updates"] = []
+            else:
+                prev_snapshot = prefix_state.get("last_state_snapshot") or {
+                    "evidence_text": prefix_state.get("baseline_evidence_text", ""),
+                    "runtime_facts_text": prefix_state.get("baseline_runtime_facts_text", "None."),
+                    "map_context_json": prefix_state.get("baseline_map_context_json", "None."),
+                    "control_actions": prefix_state.get("baseline_control_actions", ()),
+                }
+                update_text = _build_turn_state_update(
+                    prev_snapshot=prev_snapshot,
+                    current_snapshot=current_state_snapshot,
+                    catalog_header=catalog_header,
+                    control_text=control_text,
+                )
+                if update_text is not None:
+                    state_updates = prefix_state.setdefault("state_updates", [])
+                    obs_count = len(observations)
+                    if state_updates and state_updates[-1][0] == obs_count:
+                        state_updates[-1] = (obs_count, update_text)
+                    else:
+                        state_updates.append((obs_count, update_text))
+                    prefix_state["last_state_snapshot"] = current_state_snapshot
+
+            effective_system_prompt = prefix_state["system_prompt"]
+            effective_initial_user_content = prefix_state["initial_user_content"]
+            state_updates_by_obs_count = dict(prefix_state.get("state_updates") or ())
+        else:
+            effective_system_prompt = system_prompt
+            effective_initial_user_content = user_content
+            state_updates_by_obs_count = {}
+
+        base_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": effective_system_prompt},
+            {"role": "user", "content": effective_initial_user_content},
+        ]
+        if 0 in state_updates_by_obs_count:
+            base_messages.append({"role": "user", "content": state_updates_by_obs_count[0]})
+
+        seen_obs_count = 0
+        for batch in _group_observation_batches(observations):
+            base_messages.append(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": obs.tool_call_id,
+                            "type": "function",
+                            "function": {
+                                "name": obs.tool_name,
+                                "arguments": json.dumps(
+                                    dict(getattr(obs, "arguments", {}) or {}),
+                                    ensure_ascii=False,
+                                    default=str,
+                                ),
+                            },
+                        }
+                        for obs in batch
+                    ],
+                }
+            )
+            for obs in batch:
+                base_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": obs.tool_call_id,
+                        "name": obs.tool_name,
+                        "content": _compact_observation_content(obs),
+                    }
+                )
+            seen_obs_count += len(batch)
+            if seen_obs_count in state_updates_by_obs_count:
+                base_messages.append(
+                    {"role": "user", "content": state_updates_by_obs_count[seen_obs_count]}
+                )
+        messages = tuple(base_messages)
 
         execution = stage_policy.for_stage("controller")
         call_id = str(uuid4())
         deadline_at = monotonic() + execution.timeout_seconds
+        protocol_errors: list[str] = []
 
         async def generate_candidate(attempt):
             remaining = deadline_at - monotonic()
             if remaining <= 0:
                 raise TimeoutError("controller model call deadline exceeded")
+            attempt_messages = messages
+            if attempt.clean_retry and protocol_errors:
+                last_err = protocol_errors[-1]
+                attempt_messages = (
+                    *messages,
+                    {
+                        "role": "user",
+                        "content": (
+                            "Protocol Correction Required:\n"
+                            f"Your previous response violated the tool-calling contract: {last_err}.\n"
+                            "You MUST emit valid native tool call(s) in this step "
+                            "(do NOT emit plain text without a tool call, and do NOT emit disallowed parallel calls).\n"
+                            "- If sufficient evidence is already in the Evidence Catalog, call `compose_answer` "
+                            "with `answer_kind=\"knowledge_answer\"` and `selected_evidence_ids`.\n"
+                            "- If retrieval returned no relevant evidence, call `limitation`.\n"
+                            "- Otherwise, emit ONLY the single next required tool call."
+                        ),
+                    },
+                )
             request = ModelRequest(
                 stage="controller",
-                messages=messages,
+                messages=attempt_messages,
                 request_reasoning=(
                     execution.request_reasoning
                     if attempt.request_reasoning is None
@@ -281,6 +458,7 @@ class MainController:
                 timeout_seconds=remaining,
                 response_schema=None,
                 tools=tool_schemas,
+                parallel_tool_calls=(False if attempt.clean_retry else (True if tool_schemas else None)),
                 audit_context={
                     **dict(audit_context or {}),
                     "action_surface": {
@@ -295,16 +473,74 @@ class MainController:
                     },
                 } if audit_context is not None else None,
             )
-            return await self.model_client.complete(request)
+            try:
+                return await self.model_client.complete(request)
+            except ValueError as exc:
+                return exc
+
+        _non_repeatable_tools = frozenset({
+            "query_geospatial_data",
+            "create_buffer",
+            "spatial_overlay",
+            "render_geojson_layer",
+        })
+
+        def _strip_nones(val: Any) -> Any:
+            if isinstance(val, Mapping):
+                return {str(k): _strip_nones(v) for k, v in val.items() if v is not None}
+            if isinstance(val, (list, tuple)):
+                return [_strip_nones(v) for v in val]
+            return val
+
+        def _args_sig(tool_name: str, args: Mapping[str, Any]) -> tuple[str, str]:
+            return (
+                tool_name,
+                json.dumps(_strip_nones(args), ensure_ascii=False, sort_keys=True, default=str),
+            )
+
+        completed_signatures: set[tuple[str, str]] = set()
+        for obs in observations:
+            if (
+                obs.tool_name in _non_repeatable_tools
+                and obs.status in {"ok", "browser_succeeded"}
+                and getattr(obs, "arguments", None)
+            ):
+                obs_args = dict(obs.arguments)
+                if obs_args:
+                    completed_signatures.add(_args_sig(obs.tool_name, obs_args))
+
+        def validate_candidate(response: Any) -> ControllerDecision:
+            try:
+                if isinstance(response, ValueError):
+                    raise response
+                decision = self._parse_model_response(
+                    response,
+                    state=action_state,
+                    tool_call_id=call_id,
+                )
+                sub_decisions = decision.parallel_decisions or (decision,)
+                for sub in sub_decisions:
+                    if (
+                        sub.action == TOOL_CALL_ACTION
+                        and sub.tool in _non_repeatable_tools
+                        and sub.arguments
+                    ):
+                        sig = _args_sig(sub.tool, dict(sub.arguments))
+                        if sig in completed_signatures:
+                            raise ControllerOutputError(
+                                f"duplicate identical {sub.tool} call: an ok/browser_succeeded observation "
+                                "with identical arguments already exists in the current turn; proceed to "
+                                "the next missing constraint or call compose_answer"
+                            )
+                return decision
+            except ValueError as exc:
+                protocol_errors.append(str(exc))
+                raise
 
         try:
             return await execute_structured_candidate(
                 generate=generate_candidate,
-                validate=lambda response: self._parse_model_response(
-                    response,
-                    state=action_state,
-                    tool_call_id=call_id,
-                ),
+                validate=validate_candidate,
             )
         except StructuredCandidateProtocolError as exc:
             raise ControllerOutputError(
@@ -319,12 +555,35 @@ class MainController:
         tool_call_id: str,
     ) -> ControllerDecision:
         tool_calls = tuple(getattr(response, "tool_calls", ()) or ())
-        if len(tool_calls) != 1:
+        if len(tool_calls) == 0:
             raise ControllerOutputError(
-                "controller must emit exactly one native action call per planning step"
+                "controller must emit at least one native action call per planning step (received 0)"
             )
-        return controller_decision_from_tool_call(
-            tool_calls[0],
-            state=state,
-            registry=self.tool_registry,
-        )
+        if len(tool_calls) == 1:
+            return controller_decision_from_tool_call(
+                tool_calls[0],
+                state=state,
+                registry=self.tool_registry,
+            )
+
+        decisions: list[ControllerDecision] = []
+        for tool_call in tool_calls:
+            decision = controller_decision_from_tool_call(
+                tool_call,
+                state=state,
+                registry=self.tool_registry,
+            )
+            if decision.action != TOOL_CALL_ACTION or not decision.tool:
+                raise ControllerOutputError(
+                    "controller parallel tool calls are only allowed for read-only non-browser server tools "
+                    f"(received {len(tool_calls)})"
+                )
+            spec = self.tool_registry.get(decision.tool)
+            if spec.provider == "browser" or spec.side_effect:
+                raise ControllerOutputError(
+                    "controller parallel tool calls are only allowed for read-only non-browser server tools "
+                    f"(received {len(tool_calls)})"
+                )
+            decisions.append(decision)
+
+        return replace(decisions[0], parallel_decisions=tuple(decisions))

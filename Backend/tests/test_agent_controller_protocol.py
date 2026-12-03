@@ -640,3 +640,67 @@ def test_render_geojson_layer_is_exposed_only_when_active_browser_runtime_declar
     assert "render_geojson_layer" not in map_3d
     assert "render_geojson_layer" in map_2d
     assert "create_buffer" in no_map
+
+
+@pytest.mark.asyncio
+async def test_runtime_routes_compose_answer_limitation_with_empty_evidence_to_limitation() -> None:
+    from datetime import datetime
+    from app.models.search_models import DocumentResult
+    from app.services.agent.controller_protocol import ControllerDecision
+    from app.services.agent.session import InMemoryAgentSessionStore
+    from app.services.rag.contracts import RetrievalCandidate
+
+    store = InMemoryAgentSessionStore()
+    session = store.get_or_create(session_id="s-empty-limitation", principal_id="u1")
+    cand = RetrievalCandidate.from_document_result(
+        DocumentResult(
+            id="chunk-mianyang-1",
+            title="成都市河道管理条例实施办法",
+            content="成都市行政区域内河道适用本办法。",
+            similarity=0.80,
+            metadata={"chunk_id": "chunk-mianyang-1"},
+            spatial_info=None,
+            file_type="md",
+            file_size=0,
+            upload_time=datetime.now(),
+            source_url=None,
+        )
+    )
+    session.evidence_ledger.add_candidates(turn_id="turn-prev", candidates=[cand])
+
+    class LimitationComposeController:
+        async def decide(self, **kwargs):
+            return ControllerDecision(
+                action="compose_answer",
+                arguments={"answer_kind": "limitation_or_clarification", "selected_evidence_ids": []},
+            )
+
+    runtime = AgentRuntime(
+        controller=LimitationComposeController(),
+        retrieval_port=None,
+        session_store=store,
+        answer_generator=None,
+    )
+    result = await runtime.run(
+        AgentRunRequest(
+            question="绵阳市适用什么地方河道标准？",
+            session_id="s-empty-limitation",
+            principal_id="u1",
+        )
+    )
+    assert result.publication_state == "limitation"
+    assert result.frozen_evidence is None
+
+
+def test_controller_decision_parallel_decisions_contract() -> None:
+    d1 = ControllerDecision(action="tool_call", tool="retrieve_kb", arguments={"query": "A"}, tool_call_id="c1")
+    d2 = ControllerDecision(action="tool_call", tool="retrieve_kb", arguments={"query": "B"}, tool_call_id="c2")
+    assert d1.parallel_decisions == ()
+    parent = ControllerDecision(
+        action="tool_call",
+        tool="retrieve_kb",
+        arguments={"query": "A"},
+        tool_call_id="c1",
+        parallel_decisions=(d1, d2),
+    )
+    assert parent.parallel_decisions == (d1, d2)

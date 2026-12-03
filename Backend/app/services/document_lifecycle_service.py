@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 import logging
+import threading
 from typing import Any, Protocol
 from uuid import uuid4
 
@@ -29,6 +32,27 @@ class DocumentIndexDispatcher(Protocol):
 class CeleryDocumentIndexDispatcher:
     """Dispatch index jobs to Celery while keeping DB as the source of truth."""
 
+    def __init__(
+        self,
+        *,
+        enable_inprocess_fallback: bool = True,
+        inprocess_runner: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
+        self.enable_inprocess_fallback = enable_inprocess_fallback
+        self.inprocess_runner = inprocess_runner
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+
+    async def _run_inprocess(self, job_id: str) -> None:
+        try:
+            if self.inprocess_runner is not None:
+                await self.inprocess_runner(job_id)
+                return
+            from app.services.document_indexing_service import DocumentIndexingService
+
+            await DocumentIndexingService().run_job(job_id)
+        except Exception:
+            logger.exception("In-process document index fallback failed for %s", job_id)
+
     def dispatch_index_job(self, job_id: str) -> None:
         try:
             from app.worker.document_tasks import index_document_job
@@ -36,6 +60,19 @@ class CeleryDocumentIndexDispatcher:
             index_document_job.delay(job_id)
         except Exception as exc:
             logger.warning("Document index job dispatch failed for %s: %s", job_id, exc)
+            if not self.enable_inprocess_fallback:
+                return
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                threading.Thread(
+                    target=lambda: asyncio.run(self._run_inprocess(job_id)),
+                    daemon=True,
+                ).start()
+            else:
+                task = loop.create_task(self._run_inprocess(job_id))
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
 
 
 class DocumentLifecycleService:

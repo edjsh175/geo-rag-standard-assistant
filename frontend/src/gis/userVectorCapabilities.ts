@@ -9,6 +9,7 @@ import { GisExecutionError } from './contracts';
 import { readVectorDataset } from './readVectorDataset';
 import { createUserVectorLayer, setUserVectorStyle, setUserVectorVisibility } from './openlayersAdapter';
 import { defaultVectorStyle, mergeVectorStyle } from './styleContract';
+import { classifyComplianceLayerRole, COMPLIANCE_LAYER_STYLES } from './complianceLayerPresets';
 
 type FeatureState = { feature_ref: string; layer_ref: string; feature: Feature<Geometry> };
 type RecordState = UserVectorLayerState & { layer: VectorLayer<VectorSource>; features: FeatureState[] };
@@ -71,8 +72,12 @@ export const createUserVectorCapabilities = (
           ? [raw]
           : [{ type: 'Feature', geometry: raw, properties: {} }];
       const layerRef = `ul_${crypto.randomUUID()}`;
-      const style = input.style ? mergeVectorStyle(defaultVectorStyle(), input.style) : defaultVectorStyle();
       const name = input.name?.trim() || 'Spatial result';
+      const role = classifyComplianceLayerRole(name);
+      const baseStyle = role !== 'baseline_feature'
+        ? structuredClone(COMPLIANCE_LAYER_STYLES[role])
+        : defaultVectorStyle();
+      const style = input.style ? mergeVectorStyle(baseStyle, input.style) : baseStyle;
       const created = createUserVectorLayer(map, features, { layerRef, name, style });
       const featureStates = created.features.map((feature) => {
         const featureState: FeatureState = { feature_ref: `uf_${crypto.randomUUID()}`, layer_ref: layerRef, feature };

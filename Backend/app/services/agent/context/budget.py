@@ -51,7 +51,7 @@ class StageBudget:
 class ContextBudgetConfig:
     enabled: bool = True
     controller: StageBudget = field(
-        default_factory=lambda: StageBudget(max_tokens=4000, system_reserve=500, generation_reserve=800)
+        default_factory=lambda: StageBudget(max_tokens=12000, system_reserve=500, generation_reserve=800)
     )
     answer: StageBudget = field(
         default_factory=lambda: StageBudget(max_tokens=8000, system_reserve=600, generation_reserve=1500)
@@ -525,19 +525,32 @@ class ContextBudgetManager:
 
         # 5. Prioritized Evidence Catalog & Working Evidence budgeting
         # Retention priority:
-        # P1: Items referenced in question, active working items, or marked is_active
+        # P1: Items referenced in question, active SPATIAL_FACT items, or active working items
         # P2: Items sorted by relevance score descending
         # P3: Historical evidence without score
         evidence_allowance = int(remaining * 0.75)
         ref_keys = ("evidence_id", "title")
 
-        def _is_priority_item(item: Mapping[str, Any]) -> bool:
-            if item.get("is_active"):
-                return True
+        def _is_question_referenced(item: Mapping[str, Any]) -> bool:
             for k in ref_keys:
                 v = str(item.get(k) or "")
                 if v and v in question:
                     return True
+            return False
+
+        def _is_spatial_fact(item: Mapping[str, Any]) -> bool:
+            return (
+                item.get("evidence_class") == "SPATIAL_FACT"
+                or item.get("source") == "postgis"
+            )
+
+        def _is_priority_item(item: Mapping[str, Any]) -> bool:
+            if _is_question_referenced(item):
+                return True
+            if item.get("is_active") or item.get("source_type") == "working":
+                return True
+            if _is_spatial_fact(item):
+                return True
             return False
 
         priority_items: list[Mapping[str, Any]] = []
@@ -549,12 +562,20 @@ class ContextBudgetManager:
                 else:
                     other_items.append(item)
 
+        def _priority_sort_key(item: Mapping[str, Any]) -> tuple[int, int, float]:
+            q_rank = 0 if _is_question_referenced(item) else 1
+            # Ensure active SPATIAL_FACT / PostGIS items are never evicted before old unused KB hits
+            spatial_rank = 0 if _is_spatial_fact(item) else 1
+            score = float(item.get("score") or 0.0)
+            return (q_rank, spatial_rank, -score)
+
+        priority_sorted = sorted(priority_items, key=_priority_sort_key)
         other_sorted = sorted(
             other_items,
             key=lambda x: float(x.get("score") or 0.0),
             reverse=True,
         )
-        ordered_catalog = priority_items + other_sorted
+        ordered_catalog = priority_sorted + other_sorted
 
         selected_catalog: list[Mapping[str, Any]] = []
         ev_cost = 0

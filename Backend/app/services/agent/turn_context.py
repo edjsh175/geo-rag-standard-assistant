@@ -7,9 +7,10 @@ monolithic closures in AgentRuntime.run.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import asyncio
+from dataclasses import dataclass, field, is_dataclass, replace
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 from uuid import uuid4
 
 from app.services.agent.answer_generator import GeneratedAnswer
@@ -65,6 +66,9 @@ class TurnExecutionContext:
     observations: list[ToolObservation] = field(default_factory=list)
     event_listener: Callable[[AgentEvent], None] | None = None
     snapshot: FrozenEvidenceSnapshot | None = None
+    answer_requirements: tuple[str, ...] = ()
+    answer_mode: str | None = None
+    _controller_prefix_state: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
 
     async def persist_turn_event(self, event: AgentEvent) -> AgentEvent:
         persisted = await self.runtime._persist_event(self.request.principal_id, event)
@@ -249,6 +253,7 @@ class TurnExecutionContext:
             working_evidence=proj.working_evidence,
             available_tool_names=state.available_capabilities,
             available_control_actions=state.available_control_actions,
+            prefix_state=self._controller_prefix_state,
         )
         if self.main_model_name is not None:
             controller_kwargs["model_name"] = self.main_model_name
@@ -268,6 +273,33 @@ class TurnExecutionContext:
         for tool_event in outcome.events:
             await self.append_event(tool_event)
         return outcome
+
+    async def execute_tools_parallel(self, decisions: Sequence[Any]) -> list[Any]:
+        batch_id = f"batch-{uuid4().hex[:12]}"
+        raw_outcomes = await asyncio.gather(
+            *(
+                self.tool_execution.execute(
+                    turn_id=self.turn_id,
+                    session_id=self.session.session_id,
+                    trace_id=self.trace_id,
+                    call=decision,
+                )
+                for decision in decisions
+            )
+        )
+        outcomes: list[Any] = []
+        for outcome in raw_outcomes:
+            obs = getattr(outcome, "observation", None)
+            if obs is not None:
+                tagged_obs = replace(obs, batch_id=batch_id)
+                if is_dataclass(outcome) and not isinstance(outcome, type):
+                    outcome = replace(outcome, observation=tagged_obs)
+                else:
+                    outcome.observation = tagged_obs
+            for tool_event in outcome.events:
+                await self.append_event(tool_event)
+            outcomes.append(outcome)
+        return outcomes
 
     async def should_continue(self) -> str | None:
         try:
@@ -298,11 +330,19 @@ class TurnExecutionContext:
         if getattr(call, "action", None) == "compose_answer" or getattr(call, "name", None) == "compose_answer":
             raw_args = getattr(call, "arguments", {}) or {}
             if isinstance(raw_args, Mapping):
+                answer_kind = str(raw_args.get("answer_kind") or "").strip()
                 raw_selected_ids = raw_args.get("selected_evidence_ids") or []
+                raw_requirements = raw_args.get("answer_requirements") or ()
+                raw_answer_mode = raw_args.get("answer_mode")
             else:
+                answer_kind = ""
                 raw_selected_ids = []
+                raw_requirements = ()
+                raw_answer_mode = None
 
             selected_ids = [str(i).strip() for i in raw_selected_ids if str(i).strip()]
+            if answer_kind == "limitation_or_clarification" and not selected_ids:
+                return "limitation"
             items_by_id = {item.evidence_id: item for item in all_ledger_items}
             selected_items = [items_by_id[evidence_id] for evidence_id in selected_ids]
             budget_check = self.runtime.context_engine.budget_manager.check_evidence_selection(
@@ -357,6 +397,19 @@ class TurnExecutionContext:
             self.snapshot = self.session.evidence_ledger.freeze(
                 turn_id=self.turn_id,
                 evidence_ids=selected_ids,
+            )
+            if isinstance(raw_requirements, (list, tuple)):
+                self.answer_requirements = tuple(
+                    str(req).strip() for req in raw_requirements if str(req).strip()
+                )
+            elif isinstance(raw_requirements, str) and raw_requirements.strip():
+                self.answer_requirements = (raw_requirements.strip(),)
+            else:
+                self.answer_requirements = ()
+            self.answer_mode = (
+                str(raw_answer_mode).strip()
+                if isinstance(raw_answer_mode, str) and raw_answer_mode.strip()
+                else None
             )
             await self.runtime._persist_evidence_state(self.request.principal_id, self.session)
             await self.append_event(
@@ -574,6 +627,8 @@ class TurnExecutionContext:
                 retrieval_constraints=self.retrieval_constraints,
                 main_model_name=self.main_model_name,
                 session_id=self.session.session_id,
+                geometry_state=self.tool_execution.tool_runtime.geometry_store.export_state(),
+                arguments=dict(call.arguments),
             )
             if hasattr(self.runtime.session_store, "save_session"):
                 await self.runtime.session_store.save_session(self.session)
@@ -595,12 +650,31 @@ class TurnExecutionContext:
             )
 
         if kind != "compose_answer":
-            raise RuntimeError(f"unhandled LangGraph terminal kind: {kind!r}")
+            raise RuntimeError(f"unhandled terminal kind: {kind!r}")
         if self.snapshot is None or not self.snapshot.items:
             raise ValueError("knowledge publication requires Frozen Evidence")
 
         answer_frame = projection.frame
         conv_summary = projection.controller_projection.conversation_text
+        on_delta: Callable[[str], None] | None = None
+        if not self.reviewer_enabled and self.event_listener is not None:
+            listener = self.event_listener
+
+            def _emit_answer_delta(delta: str) -> None:
+                if not isinstance(delta, str) or delta == "":
+                    return
+                listener(
+                    AgentEvent(
+                        event_type="answer_delta",
+                        session_id=self.session.session_id,
+                        turn_id=self.turn_id,
+                        trace_id=self.trace_id,
+                        payload={"delta": delta},
+                    )
+                )
+
+            on_delta = _emit_answer_delta
+
         try:
             publication_outcome = await self.runtime.answer_publication_pipeline.run(
                 question=self.question,
@@ -617,6 +691,9 @@ class TurnExecutionContext:
                 append_event=self.append_event,
                 save_snapshot=self.save_snapshot_audited,
                 is_cancelled=self.is_cancelled,
+                answer_requirements=self.answer_requirements,
+                answer_mode=self.answer_mode,
+                on_delta=on_delta,
             )
         except Exception as exc:
             logger.exception(

@@ -1,9 +1,6 @@
-"""LangGraph-owned planning loop for Controller and server-side tools.
+"""Deprecated LangGraph planning wrapper retained for compatibility tests.
 
-This subgraph intentionally stops at semantic terminal decisions
-(direct/clarify/limitation/compose) and browser execution handoff. Durable
-business facts remain outside graph state and are accessed through the
-request-scoped context callbacks.
+Production execution uses ``app.services.agent.loop.run_agent_loop`` directly.
 """
 
 from __future__ import annotations

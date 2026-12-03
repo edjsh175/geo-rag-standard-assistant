@@ -7,19 +7,20 @@ on :mod:`app.services.rag.contracts`.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
+import inspect
 import json
 import logging
 import re
-from typing import Any
+from typing import Any, Sequence
 
 from sqlalchemy import text
 
 from app.core.config import settings
 from app.core.database import db_manager
 from app.core.llm_config import llm_config
-from app.models.search_models import DocumentResult
-from app.services.document_asset_service import DocumentAssetService
+from app.models.search_models import DocumentResult, MetadataFilter
 from app.services.rag.contracts import (
     RetrievalCandidate,
     RetrievalChannelDiagnostic,
@@ -31,7 +32,17 @@ from app.services.rag.contracts import (
 from app.services.rag.filters import RagFilterEngine
 from app.services.rag.fusion import rrf_fuse
 from app.services.rag.query_planner import QueryPlanner
-from app.services.rag.reranker import BaseReranker, RagReranker, create_reranker
+from app.services.rag.reranker import BaseReranker, create_reranker
+from app.services.rag.text_utils import (
+    COMPACT_STANDARD_CODE_PATTERN,
+    PROVINCE_STANDARD_PREFIXES,
+    QUERY_STOP_WORDS,
+    STANDARD_CODE_QUERY_PATTERN,
+    extract_standard_code,
+    normalize_standard_code,
+    region_aliases,
+    tokenize_query,
+)
 from app.services.standard_scope_sql import (
     build_standard_scope_predicate,
     effective_fact_clause,
@@ -40,86 +51,21 @@ from app.services.standard_scope_sql import (
 
 logger = logging.getLogger(__name__)
 
-PROVINCE_STANDARD_PREFIXES = {
-    "北京市": "DB11",
-    "天津市": "DB12",
-    "河北省": "DB13",
-    "山西省": "DB14",
-    "内蒙古自治区": "DB15",
-    "辽宁省": "DB21",
-    "吉林省": "DB22",
-    "黑龙江省": "DB23",
-    "上海市": "DB31",
-    "江苏省": "DB32",
-    "浙江省": "DB33",
-    "安徽省": "DB34",
-    "福建省": "DB35",
-    "江西省": "DB36",
-    "山东省": "DB37",
-    "河南省": "DB41",
-    "湖北省": "DB42",
-    "湖南省": "DB43",
-    "广东省": "DB44",
-    "广西壮族自治区": "DB45",
-    "海南省": "DB46",
-    "重庆市": "DB50",
-    "四川省": "DB51",
-    "贵州省": "DB52",
-    "云南省": "DB53",
-    "西藏自治区": "DB54",
-    "陕西省": "DB61",
-    "甘肃省": "DB62",
-    "青海省": "DB63",
-    "宁夏回族自治区": "DB64",
-    "新疆维吾尔自治区": "DB65",
-}
-
-QUERY_STOP_WORDS = {
-    "查一下",
-    "查询",
-    "检索",
-    "有哪些",
-    "哪些",
-    "相关",
-    "标准",
-    "规范",
-    "一下",
-    "请",
-    "的",
-    "有",
-    "吗",
-    "？",
-    "?",
-    "和",
-    "与",
-}
-
-STANDARD_CODE_QUERY_PATTERN = re.compile(
-    r"""
-    (?P<code>
-        [A-Z]{1,6}\d{0,4}
-        (?:\s*[/_]\s*[A-Z])?
-        (?:\s*[-_/]?\s*\d+(?:\.\d+)*)+
-        \s*[-—]\s*\d{4}
-    )
-    """,
-    re.VERBOSE,
-)
-COMPACT_STANDARD_CODE_PATTERN = re.compile(r"^[A-Z]{2,10}\d{6,}$")
+_region_aliases = region_aliases
 
 
-def _region_aliases(name: str) -> list[str]:
-    aliases = {
-        name,
-        name.removesuffix("省"),
-        name.removesuffix("市"),
-        name.removesuffix("特别行政区"),
-        name.removesuffix("壮族自治区"),
-        name.removesuffix("回族自治区"),
-        name.removesuffix("维吾尔自治区"),
-        name.removesuffix("自治区"),
-    }
-    return [alias for alias in aliases if alias]
+def _filter_supported_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Pass only kwargs accepted by ``fn`` so monkeypatched test doubles work safely."""
+    if not kwargs:
+        return {}
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return kwargs
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {key: value for key, value in kwargs.items() if key in params}
 
 
 class PostgresRetrievalAdapter:
@@ -138,63 +84,79 @@ class PostgresRetrievalAdapter:
             )
         self.query_planner = QueryPlanner()
 
+    async def aclose(self) -> None:
+        """Close any async resources owned by the configured reranker."""
+        aclose_fn = getattr(self.reranker, "aclose", None)
+        if aclose_fn is not None and inspect.iscoroutinefunction(aclose_fn):
+            await aclose_fn()
+
     async def retrieve(self, query: RetrievalQuery) -> RetrievalResult:
         plan = self.query_planner.plan(query)
         mode = plan.search_mode
         expanded_top_k = plan.candidate_k
 
-        exact_results: list[DocumentResult] = []
-        keyword_results: list[DocumentResult] = []
-        vector_results: list[DocumentResult] = []
-        embedding_available = False
-        channels: list[RetrievalChannelDiagnostic] = []
-        scope_kwargs = (
-            {"standard_scope": query.standard_scope}
-            if query.standard_scope is not None
-            else {}
-        )
+        region_prefixes: set[str] = set()
+        if (
+            query.spatial_filter is not None
+            and (query.spatial_filter.spatial_relation or "intersects").lower() != "disjoint"
+        ):
+            region_prefixes = await self.filter_engine.get_region_prefixes_for_geometry(
+                query.spatial_filter
+            )
 
-        if mode in {"hybrid", "keyword", "exact"}:
+        common_kwargs: dict[str, Any] = {}
+        if query.standard_scope is not None:
+            common_kwargs["standard_scope"] = query.standard_scope
+        if query.metadata_filter is not None:
+            common_kwargs["metadata_filter"] = query.metadata_filter
+        if region_prefixes:
+            common_kwargs["region_prefixes"] = region_prefixes
+
+        async def _run_exact_channel() -> tuple[list[DocumentResult], RetrievalChannelDiagnostic]:
             try:
-                exact_results = await self._exact_standard_code_search(
+                call_kwargs = _filter_supported_kwargs(
+                    self._exact_standard_code_search,
+                    common_kwargs,
+                )
+                results = await self._exact_standard_code_search(
                     query.query_text,
                     expanded_top_k,
-                    **scope_kwargs,
+                    **call_kwargs,
                 )
-                channels.append(
-                    RetrievalChannelDiagnostic(channel="exact", state="succeeded")
-                )
+                return results, RetrievalChannelDiagnostic(channel="exact", state="succeeded")
             except Exception as exc:
                 logger.warning("Exact retrieval unavailable: %s", exc, exc_info=True)
-                channels.append(
-                    RetrievalChannelDiagnostic(
-                        channel="exact",
-                        state="unavailable",
-                        detail=type(exc).__name__,
-                    )
+                return [], RetrievalChannelDiagnostic(
+                    channel="exact",
+                    state="unavailable",
+                    detail=type(exc).__name__,
                 )
 
-        if mode in {"hybrid", "keyword"}:
+        async def _run_keyword_channel() -> tuple[list[DocumentResult], RetrievalChannelDiagnostic]:
             try:
-                keyword_results = await self._keyword_search(
+                call_kwargs = _filter_supported_kwargs(
+                    self._keyword_search,
+                    common_kwargs,
+                )
+                results = await self._keyword_search(
                     query.query_text,
                     expanded_top_k,
-                    **scope_kwargs,
+                    **call_kwargs,
                 )
-                channels.append(
-                    RetrievalChannelDiagnostic(channel="keyword", state="succeeded")
-                )
+                return results, RetrievalChannelDiagnostic(channel="keyword", state="succeeded")
             except Exception as exc:
                 logger.warning("Keyword retrieval unavailable: %s", exc, exc_info=True)
-                channels.append(
-                    RetrievalChannelDiagnostic(
-                        channel="keyword",
-                        state="unavailable",
-                        detail=type(exc).__name__,
-                    )
+                return [], RetrievalChannelDiagnostic(
+                    channel="keyword",
+                    state="unavailable",
+                    detail=type(exc).__name__,
                 )
 
-        if mode in {"hybrid", "semantic"}:
+        async def _run_vector_channel() -> tuple[
+            list[DocumentResult],
+            RetrievalChannelDiagnostic | None,
+            bool,
+        ]:
             try:
                 query_embedding = await self._get_query_embedding(query.query_text)
             except Exception as exc:
@@ -202,36 +164,78 @@ class PostgresRetrievalAdapter:
                     "Embedding unavailable; continuing with exact/keyword retrieval: %s",
                     exc,
                 )
-                query_embedding = []
-                channels.append(
+                return (
+                    [],
                     RetrievalChannelDiagnostic(
                         channel="vector",
                         state="unavailable",
                         detail=type(exc).__name__,
-                    )
+                    ),
+                    False,
                 )
 
-            if query_embedding:
-                embedding_available = True
-                try:
-                    vector_results = await self._vector_search(
-                        query_embedding=query_embedding,
-                        top_k=expanded_top_k,
-                        threshold=query.threshold,
-                        **scope_kwargs,
-                    )
-                    channels.append(
-                        RetrievalChannelDiagnostic(channel="vector", state="succeeded")
-                    )
-                except Exception as exc:
-                    logger.warning("Vector retrieval unavailable: %s", exc, exc_info=True)
-                    channels.append(
-                        RetrievalChannelDiagnostic(
-                            channel="vector",
-                            state="unavailable",
-                            detail=type(exc).__name__,
-                        )
-                    )
+            if not query_embedding:
+                return [], None, False
+
+            try:
+                call_kwargs = _filter_supported_kwargs(
+                    self._vector_search,
+                    common_kwargs,
+                )
+                results = await self._vector_search(
+                    query_embedding=query_embedding,
+                    top_k=expanded_top_k,
+                    threshold=query.threshold,
+                    **call_kwargs,
+                )
+                return (
+                    results,
+                    RetrievalChannelDiagnostic(channel="vector", state="succeeded"),
+                    True,
+                )
+            except Exception as exc:
+                logger.warning("Vector retrieval unavailable: %s", exc, exc_info=True)
+                return (
+                    [],
+                    RetrievalChannelDiagnostic(
+                        channel="vector",
+                        state="unavailable",
+                        detail=type(exc).__name__,
+                    ),
+                    True,
+                )
+
+        channel_names: list[str] = []
+        channel_coros: list[Any] = []
+        if mode in {"hybrid", "keyword", "exact"}:
+            channel_names.append("exact")
+            channel_coros.append(_run_exact_channel())
+        if mode in {"hybrid", "keyword"}:
+            channel_names.append("keyword")
+            channel_coros.append(_run_keyword_channel())
+        if mode in {"hybrid", "semantic"}:
+            channel_names.append("vector")
+            channel_coros.append(_run_vector_channel())
+
+        outcomes = await asyncio.gather(*channel_coros) if channel_coros else []
+
+        exact_results: list[DocumentResult] = []
+        keyword_results: list[DocumentResult] = []
+        vector_results: list[DocumentResult] = []
+        embedding_available = False
+        channels: list[RetrievalChannelDiagnostic] = []
+
+        for channel_name, outcome in zip(channel_names, outcomes):
+            if channel_name == "exact":
+                exact_results, diag = outcome
+                channels.append(diag)
+            elif channel_name == "keyword":
+                keyword_results, diag = outcome
+                channels.append(diag)
+            elif channel_name == "vector":
+                vector_results, diag, embedding_available = outcome
+                if diag is not None:
+                    channels.append(diag)
 
         candidate_results = rrf_fuse(
             [exact_results, keyword_results, vector_results],
@@ -258,15 +262,37 @@ class PostgresRetrievalAdapter:
             )
 
         if query.use_rerank:
-            final_results = self.reranker.rerank(
-                plan.query_text,
-                candidate_results,
-                top_k=plan.top_k,
-                metadata_filter=query.metadata_filter,
-                spatial_filter=query.spatial_filter,
-            )
+            rerank_k = max(plan.top_k, len(candidate_results))
+            arerank_fn = getattr(self.reranker, "arerank", None)
+            if arerank_fn is not None and inspect.iscoroutinefunction(arerank_fn):
+                ranked_results = await arerank_fn(
+                    plan.query_text,
+                    candidate_results,
+                    top_k=rerank_k,
+                    metadata_filter=query.metadata_filter,
+                    spatial_filter=query.spatial_filter,
+                )
+            else:
+                ranked_results = self.reranker.rerank(
+                    plan.query_text,
+                    candidate_results,
+                    top_k=rerank_k,
+                    metadata_filter=query.metadata_filter,
+                    spatial_filter=query.spatial_filter,
+                )
         else:
-            final_results = candidate_results[: plan.top_k]
+            ranked_results = candidate_results
+
+        if plan.intent == "standard_code" or self._has_explicit_standard_code_filter(query.metadata_filter):
+            effective_cap = plan.top_k
+        else:
+            effective_cap = max(1, int(getattr(settings, "RAG_MAX_CHUNKS_PER_DOC", 2) or 2))
+
+        final_results = self._apply_per_doc_quota(
+            ranked_results,
+            top_k=plan.top_k,
+            max_chunks_per_doc=effective_cap,
+        )
 
         if query.standard_scope is not None and final_results:
             await self._attach_standard_scope_provenance(
@@ -299,9 +325,7 @@ class PostgresRetrievalAdapter:
         RetrievalCandidate/Evidence metadata.
         """
         standard_keys = {
-            DocumentAssetService.normalize_standard_code(
-                str(result.metadata.get("standard_code") or "")
-            )
+            normalize_standard_code(str(result.metadata.get("standard_code") or ""))
             for result in results
         }
         standard_keys.discard("")
@@ -343,9 +367,7 @@ class PostgresRetrievalAdapter:
             ).mappings().all()
         facts = {str(row["standard_key"]): dict(row) for row in rows}
         for result in results:
-            key = DocumentAssetService.normalize_standard_code(
-                str(result.metadata.get("standard_code") or "")
-            )
+            key = normalize_standard_code(str(result.metadata.get("standard_code") or ""))
             fact = facts.get(key)
             if fact is None:
                 continue
@@ -368,6 +390,108 @@ class PostgresRetrievalAdapter:
     ) -> tuple[str, dict[str, Any]]:
         return build_standard_scope_predicate(alias=alias, scope=scope)
 
+    @staticmethod
+    def _uploaded_scope_predicate(
+        scope: StandardScopeConstraint | None,
+        *,
+        doc_alias: str = "d",
+    ) -> tuple[str, dict[str, Any]]:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", doc_alias):
+            raise ValueError("invalid SQL alias")
+        if scope is None:
+            return "", {}
+
+        target = str(scope.adcode or "").strip()
+        uploaded_scope_adcode = target
+        uploaded_scope_city_adcode = f"{target[:4]}00" if len(target) >= 4 else target
+        uploaded_scope_province_adcode = f"{target[:2]}0000" if len(target) >= 2 else target
+
+        adcode_expr = (
+            f"COALESCE("
+            f"NULLIF(BTRIM({doc_alias}.metadata->>'scope_adcode'), ''), "
+            f"NULLIF(BTRIM({doc_alias}.metadata->>'adcode'), ''), "
+            f"NULLIF(BTRIM({doc_alias}.spatial_metadata->>'adcode'), '')"
+            f")"
+        )
+        clause = f"""
+            AND (
+                COALESCE(NULLIF(BTRIM({doc_alias}.metadata->>'scope_type'), ''), '') = 'nationwide'
+                OR {adcode_expr} IS NULL
+                OR {adcode_expr} IN (
+                    :uploaded_scope_adcode,
+                    :uploaded_scope_city_adcode,
+                    :uploaded_scope_province_adcode
+                )
+            )
+        """
+        return clause, {
+            "uploaded_scope_adcode": uploaded_scope_adcode,
+            "uploaded_scope_city_adcode": uploaded_scope_city_adcode,
+            "uploaded_scope_province_adcode": uploaded_scope_province_adcode,
+        }
+
+    @staticmethod
+    def _has_explicit_standard_code_filter(metadata_filter: MetadataFilter | None) -> bool:
+        if metadata_filter is None:
+            return False
+        if getattr(metadata_filter, "standard_code", None):
+            return True
+        custom = getattr(metadata_filter, "custom_filters", None)
+        return isinstance(custom, dict) and bool(custom.get("standard_code"))
+
+    @staticmethod
+    def _document_diversity_key(result: DocumentResult) -> str:
+        meta = result.metadata or {}
+        raw_code = str(meta.get("standard_code") or "").strip()
+        if raw_code:
+            norm_code = normalize_standard_code(raw_code)
+            return f"std:{norm_code or raw_code.lower()}"
+        doc_id = str(meta.get("document_id") or "").strip()
+        if doc_id:
+            return f"doc:{doc_id}"
+        title = str(meta.get("document_name") or result.title or result.id or "").strip()
+        return f"title:{title}"
+
+    @classmethod
+    def _apply_per_doc_quota(
+        cls,
+        results: Sequence[DocumentResult],
+        *,
+        top_k: int,
+        max_chunks_per_doc: int,
+    ) -> list[DocumentResult]:
+        """Select up to `top_k` candidates while limiting per-document concentration.
+
+        Primary pass greedily admits up to `max_chunks_per_doc` chunks per document/standard;
+        if fewer than `top_k` slots are filled across unique documents, remaining highest-ranked
+        candidates are backfilled so total recall is never dropped.
+        """
+        if top_k <= 0 or not results:
+            return []
+        cap = max(1, int(max_chunks_per_doc))
+        if cap >= top_k:
+            return list(results[:top_k])
+
+        selected: list[DocumentResult] = []
+        overflow: list[DocumentResult] = []
+        doc_counts: dict[str, int] = {}
+
+        for item in results:
+            doc_key = cls._document_diversity_key(item)
+            count = doc_counts.get(doc_key, 0)
+            if count < cap:
+                selected.append(item)
+                doc_counts[doc_key] = count + 1
+                if len(selected) >= top_k:
+                    break
+            else:
+                overflow.append(item)
+
+        if len(selected) < top_k and overflow:
+            selected.extend(overflow[: top_k - len(selected)])
+
+        return selected[:top_k]
+
     def _merge_and_dedupe_results(
         self,
         *result_groups: list[DocumentResult],
@@ -377,7 +501,12 @@ class PostgresRetrievalAdapter:
         ordered_keys: list[str] = []
 
         for result in [item for group in result_groups for item in group]:
-            key = str(result.metadata.get("document_name") or result.title or result.id)
+            key = str(
+                result.metadata.get("chunk_id")
+                or result.metadata.get("document_name")
+                or result.title
+                or result.id
+            )
             existing = merged.get(key)
             if existing is None:
                 ordered_keys.append(key)
@@ -395,7 +524,12 @@ class PostgresRetrievalAdapter:
     ) -> list[DocumentResult]:
         merged: dict[str, DocumentResult] = {}
         for result in [*primary_results, *secondary_results]:
-            key = str(result.metadata.get("document_name") or result.title or result.id)
+            key = str(
+                result.metadata.get("chunk_id")
+                or result.metadata.get("document_name")
+                or result.title
+                or result.id
+            )
             existing = merged.get(key)
             if existing is None or result.similarity > existing.similarity:
                 merged[key] = result
@@ -411,51 +545,33 @@ class PostgresRetrievalAdapter:
         *,
         standard_scope: StandardScopeConstraint | None = None,
     ) -> list[str]:
-        effective_query = query
         if standard_scope is not None:
-            for alias in _region_aliases(standard_scope.region_name):
-                effective_query = effective_query.replace(alias, " ")
+            excluded_phrases: list[str] = [*region_aliases(standard_scope.region_name)]
             province_prefix = PROVINCE_STANDARD_PREFIXES.get(standard_scope.region_name)
             if province_prefix:
-                effective_query = re.sub(
-                    re.escape(province_prefix),
-                    " ",
-                    effective_query,
-                    flags=re.IGNORECASE,
-                )
+                excluded_phrases.append(province_prefix)
+            return tokenize_query(query, excluded_phrases=excluded_phrases, max_terms=10)
 
-        compact_query = re.sub(r"\s+", "", effective_query)
-        terms: list[str] = []
+        compact_query = re.sub(r"\s+", "", query or "").lower()
+        region_terms: list[str] = []
+        for region_name, standard_prefix in PROVINCE_STANDARD_PREFIXES.items():
+            matched_aliases = [
+                alias for alias in region_aliases(region_name) if alias in compact_query
+            ]
+            if matched_aliases:
+                region_terms.extend([*matched_aliases, standard_prefix])
 
-        if standard_scope is None:
-            for region_name, standard_prefix in PROVINCE_STANDARD_PREFIXES.items():
-                matched_aliases = [
-                    alias for alias in _region_aliases(region_name) if alias in compact_query
-                ]
-                if matched_aliases:
-                    terms.extend([*matched_aliases, standard_prefix])
-
-        cleaned = compact_query
-        for word in QUERY_STOP_WORDS:
-            cleaned = cleaned.replace(word, "")
-
-        for token in re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]{2,}", cleaned):
-            if token and token not in QUERY_STOP_WORDS:
-                terms.append(token)
-
-        spaced_cleaned = effective_query
-        for word in QUERY_STOP_WORDS:
-            spaced_cleaned = spaced_cleaned.replace(word, " ")
-
-        for token in re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]{2,}", spaced_cleaned):
-            if token and token not in QUERY_STOP_WORDS:
-                terms.append(token)
-
+        tokenized = tokenize_query(query, max_terms=10)
         deduped_terms: list[str] = []
-        for term in terms:
-            if term not in deduped_terms:
+        seen_lower: set[str] = set()
+        for term in [*region_terms, *tokenized]:
+            key = term.lower()
+            if key not in seen_lower:
+                seen_lower.add(key)
                 deduped_terms.append(term)
-        return deduped_terms[:6]
+                if len(deduped_terms) >= 10:
+                    break
+        return deduped_terms
 
     @staticmethod
     def _infer_file_type(document_name: str | None) -> str:
@@ -473,6 +589,7 @@ class PostgresRetrievalAdapter:
     ) -> DocumentResult:
         document_name = row.document_name
         metadata: dict[str, Any] = {
+            "chunk_id": str(row.id),
             "standard_code": row.standard_code,
             "document_name": document_name,
             "document_type": "标准规范",
@@ -514,7 +631,7 @@ class PostgresRetrievalAdapter:
         return DocumentResult(
             id=str(row.id),
             title=document_name,
-            content=row.content[:500] if row.content else "",
+            content=row.content or "",
             similarity=float(similarity),
             vector_similarity=vec_sim,
             keyword_score=kw_score,
@@ -547,6 +664,18 @@ class PostgresRetrievalAdapter:
                 "match_type": match_type,
             }
         )
+        header_path = getattr(row, "header_path", None)
+        if header_path is not None:
+            metadata["section_path"] = header_path
+        else:
+            metadata.setdefault("section_path", None)
+
+        page_number = getattr(row, "page_number", None)
+        if page_number is not None:
+            metadata["page_number"] = page_number
+        else:
+            metadata.setdefault("page_number", None)
+
         spatial_info = self._coerce_json_dict(
             getattr(row, "spatial_metadata", None)
         ) or None
@@ -565,7 +694,7 @@ class PostgresRetrievalAdapter:
         return DocumentResult(
             id=str(row.document_id),
             title=row.title or row.filename,
-            content=row.content[:500] if row.content else "",
+            content=row.content or "",
             similarity=float(similarity),
             vector_similarity=vec_sim,
             keyword_score=kw_score,
@@ -594,23 +723,7 @@ class PostgresRetrievalAdapter:
         return {}
 
     def _extract_standard_code_query(self, query: str) -> str | None:
-        upper_query = (query or "").upper().strip()
-        if not upper_query:
-            return None
-        match = STANDARD_CODE_QUERY_PATTERN.search(upper_query)
-        if match:
-            normalized = DocumentAssetService.normalize_standard_code(match.group("code"))
-            if normalized:
-                return normalized
-        compact_query = re.sub(r"[^0-9A-Z]+", "", upper_query)
-        if (
-            COMPACT_STANDARD_CODE_PATTERN.fullmatch(compact_query)
-            and compact_query[-4:].isdigit()
-        ):
-            normalized = DocumentAssetService.normalize_standard_code(compact_query)
-            if normalized:
-                return normalized
-        return None
+        return extract_standard_code(query)
 
     async def _rerank_results(
         self,
@@ -620,6 +733,9 @@ class PostgresRetrievalAdapter:
     ) -> list[DocumentResult]:
         if not results:
             return results
+        arerank_fn = getattr(self.reranker, "arerank", None)
+        if arerank_fn is not None and inspect.iscoroutinefunction(arerank_fn):
+            return await arerank_fn(query, results, top_k=top_k)
         return self.reranker.rerank(query, results, top_k=top_k)
 
     async def _exact_standard_code_search(
@@ -627,6 +743,8 @@ class PostgresRetrievalAdapter:
         query: str,
         top_k: int,
         standard_scope: StandardScopeConstraint | None = None,
+        metadata_filter: MetadataFilter | None = None,
+        region_prefixes: set[str] | None = None,
     ) -> list[DocumentResult]:
         query_standard_code = self._extract_standard_code_query(query)
         if not query_standard_code or not db_manager.postgres_sessionmaker:
@@ -635,6 +753,11 @@ class PostgresRetrievalAdapter:
         scope_clause, scope_params = self._standard_scope_predicate(
             alias="policy_chunks",
             scope=standard_scope,
+        )
+        filter_clause, filter_params = self.filter_engine.build_policy_sql_predicates(
+            metadata_filter,
+            region_prefixes,
+            alias="policy_chunks",
         )
         sql = text(
             f"""
@@ -646,6 +769,7 @@ class PostgresRetrievalAdapter:
             FROM policy_chunks
             WHERE REGEXP_REPLACE(LOWER(COALESCE(standard_code, '')), '[^a-z0-9]+', '', 'g') = :standard_code
               {scope_clause}
+              {filter_clause}
               AND NOT EXISTS (
                   SELECT 1 FROM document_overrides dov
                   WHERE (dov.doc_id = policy_chunks.id::text OR dov.doc_id = policy_chunks.standard_code)
@@ -658,7 +782,12 @@ class PostgresRetrievalAdapter:
         async with db_manager.get_postgres_session() as session:
             result = await session.execute(
                 sql,
-                {"standard_code": query_standard_code, "limit": top_k, **scope_params},
+                {
+                    "standard_code": query_standard_code,
+                    "limit": top_k,
+                    **scope_params,
+                    **filter_params,
+                },
             )
             rows = result.fetchall()
         return [
@@ -671,82 +800,134 @@ class PostgresRetrievalAdapter:
             for row in rows
         ]
 
+    async def _policy_keyword_search(
+        self,
+        terms: list[str],
+        top_k: int,
+        standard_scope: StandardScopeConstraint | None = None,
+        metadata_filter: MetadataFilter | None = None,
+        region_prefixes: set[str] | None = None,
+        deleted_clause: str = (
+            "AND NOT EXISTS ("
+            "SELECT 1 FROM document_overrides dov "
+            "WHERE (dov.doc_id = policy_chunks.id::text OR dov.doc_id = policy_chunks.standard_code) "
+            "AND dov.deleted_at IS NOT NULL)"
+        ),
+    ) -> list[DocumentResult]:
+        conditions: list[str] = []
+        params: dict[str, Any] = {"limit": top_k, "term_count": float(len(terms))}
+        score_parts: list[str] = []
+        for index, term in enumerate(terms):
+            param_name = f"kw_{index}"
+            params[param_name] = f"%{term}%"
+            conditions.append(
+                f"(standard_code ILIKE :{param_name} "
+                f"OR document_name ILIKE :{param_name} "
+                f"OR chinese_name ILIKE :{param_name} "
+                f"OR keyword ILIKE :{param_name} "
+                f"OR content ILIKE :{param_name})"
+            )
+            score_parts.append(
+                f"(CASE "
+                f"WHEN standard_code ILIKE :{param_name} THEN 1.0 "
+                f"WHEN document_name ILIKE :{param_name} OR chinese_name ILIKE :{param_name} THEN 0.85 "
+                f"WHEN keyword ILIKE :{param_name} THEN 0.75 "
+                f"WHEN content ILIKE :{param_name} THEN 0.55 "
+                f"ELSE 0.0 END)"
+            )
+        scope_clause, scope_params = self._standard_scope_predicate(
+            alias="policy_chunks",
+            scope=standard_scope,
+        )
+        filter_clause, filter_params = self.filter_engine.build_policy_sql_predicates(
+            metadata_filter,
+            region_prefixes,
+            alias="policy_chunks",
+        )
+        params.update(scope_params)
+        params.update(filter_params)
+        sql = text(
+            f"""
+            SELECT
+                id, standard_code, document_name, content,
+                category, keyword, chinese_name, english_name,
+                release_date, implement_date, standard_status,
+                release_unit, charge_unit, draft_unit, application_scope,
+                LEAST(0.95, 0.35 + 0.60 * (({' + '.join(score_parts)}) / :term_count)) AS similarity
+            FROM policy_chunks
+            WHERE ({' OR '.join(conditions)})
+              {scope_clause}
+              {filter_clause}
+              {deleted_clause}
+            ORDER BY similarity DESC, document_name, id
+            LIMIT :limit
+            """
+        )
+        async with db_manager.get_postgres_session() as session:
+            result = await session.execute(sql, params)
+            rows = result.fetchall()
+        return [
+            self._build_policy_chunk_result(
+                row,
+                similarity=float(row.similarity),
+                match_type="keyword",
+            )
+            for row in rows
+        ]
+
     async def _keyword_search(
         self,
         query: str,
         top_k: int,
         standard_scope: StandardScopeConstraint | None = None,
+        metadata_filter: MetadataFilter | None = None,
+        region_prefixes: set[str] | None = None,
     ) -> list[DocumentResult]:
         terms = self._extract_keyword_terms(query, standard_scope=standard_scope)
         if not terms or not db_manager.postgres_sessionmaker:
             return []
+        deleted_clause = """
+            AND NOT EXISTS (
+                SELECT 1 FROM document_overrides dov
+                WHERE (dov.doc_id = policy_chunks.id::text OR dov.doc_id = policy_chunks.standard_code)
+                  AND dov.deleted_at IS NOT NULL
+            )
+        """
         try:
-            conditions: list[str] = []
-            params: dict[str, Any] = {"limit": top_k}
-            score_parts: list[str] = []
-            for index, term in enumerate(terms):
-                param_name = f"kw_{index}"
-                params[param_name] = f"%{term}%"
-                conditions.append(
-                    f"(standard_code ILIKE :{param_name} OR document_name ILIKE :{param_name} OR content ILIKE :{param_name})"
-                )
-                score_parts.append(
-                    f"(CASE WHEN standard_code ILIKE :{param_name} THEN 0.20 ELSE 0 END)"
-                    f" + (CASE WHEN document_name ILIKE :{param_name} THEN 0.12 ELSE 0 END)"
-                    f" + (CASE WHEN content ILIKE :{param_name} THEN 0.04 ELSE 0 END)"
-                )
-            scope_clause, scope_params = self._standard_scope_predicate(
-                alias="policy_chunks",
-                scope=standard_scope,
+            policy_coro = self._policy_keyword_search(
+                terms,
+                top_k,
+                standard_scope=standard_scope,
+                metadata_filter=metadata_filter,
+                region_prefixes=region_prefixes,
+                deleted_clause=deleted_clause,
             )
-            params.update(scope_params)
-            sql = text(
-                f"""
-                WITH matched AS (
-                    SELECT DISTINCT ON (document_name)
-                        id, standard_code, document_name, content,
-                        category, keyword, chinese_name, english_name,
-                        release_date, implement_date, standard_status,
-                        release_unit, charge_unit, draft_unit, application_scope,
-                        LEAST(0.95, 0.55 + ({' + '.join(score_parts)})) AS similarity
-                    FROM policy_chunks
-                    WHERE ({' OR '.join(conditions)})
-                      {scope_clause}
-                      AND NOT EXISTS (
-                          SELECT 1 FROM document_overrides dov
-                          WHERE (dov.doc_id = policy_chunks.id::text OR dov.doc_id = policy_chunks.standard_code)
-                            AND dov.deleted_at IS NOT NULL
-                      )
-                    ORDER BY document_name, similarity DESC, id
-                )
-                SELECT * FROM matched
-                ORDER BY similarity DESC, document_name
-                LIMIT :limit
-                """
+            uploaded_raw_kwargs: dict[str, Any] = {}
+            if standard_scope is not None:
+                uploaded_raw_kwargs["standard_scope"] = standard_scope
+            if metadata_filter is not None:
+                uploaded_raw_kwargs["metadata_filter"] = metadata_filter
+            uploaded_kwargs = _filter_supported_kwargs(
+                self._uploaded_keyword_search,
+                uploaded_raw_kwargs,
             )
-            async with db_manager.get_postgres_session() as session:
-                result = await session.execute(sql, params)
-                rows = result.fetchall()
-            policy_results = [
-                self._build_policy_chunk_result(
-                    row,
-                    similarity=float(row.similarity),
-                    match_type="keyword",
+            policy_outcome, uploaded_outcome = await asyncio.gather(
+                policy_coro,
+                self._uploaded_keyword_search(query, top_k, terms, **uploaded_kwargs),
+                return_exceptions=True,
+            )
+            if isinstance(policy_outcome, BaseException):
+                raise policy_outcome
+            policy_results = policy_outcome
+            if isinstance(uploaded_outcome, BaseException):
+                logger.warning(
+                    "Uploaded-document keyword retrieval unavailable; "
+                    "continuing with policy chunks: %s",
+                    uploaded_outcome.__cause__ or uploaded_outcome,
                 )
-                for row in rows
-            ]
-            uploaded_results: list[DocumentResult] = []
-            if standard_scope is None:
-                try:
-                    uploaded_results = await self._uploaded_keyword_search(
-                        query, top_k, terms
-                    )
-                except RuntimeError as exc:
-                    logger.warning(
-                        "Uploaded-document keyword retrieval unavailable; "
-                        "continuing with policy chunks: %s",
-                        exc.__cause__ or exc,
-                    )
+                uploaded_results: list[DocumentResult] = []
+            else:
+                uploaded_results = uploaded_outcome
             return self._merge_source_results(policy_results, uploaded_results, top_k)
         except Exception as exc:
             raise RuntimeError("keyword retrieval unavailable") from exc
@@ -756,6 +937,8 @@ class PostgresRetrievalAdapter:
         query: str,
         top_k: int,
         terms: list[str] | None = None,
+        metadata_filter: MetadataFilter | None = None,
+        standard_scope: StandardScopeConstraint | None = None,
     ) -> list[DocumentResult]:
         del query
         terms = terms or []
@@ -763,40 +946,56 @@ class PostgresRetrievalAdapter:
             return []
         try:
             conditions: list[str] = []
-            params: dict[str, Any] = {"limit": top_k}
+            params: dict[str, Any] = {"limit": top_k, "term_count": float(len(terms))}
             score_parts: list[str] = []
             for index, term in enumerate(terms):
                 param_name = f"uploaded_kw_{index}"
                 params[param_name] = f"%{term}%"
                 conditions.append(
-                    f"(d.title ILIKE :{param_name} OR d.filename ILIKE :{param_name} OR c.content ILIKE :{param_name})"
+                    f"(d.title ILIKE :{param_name} "
+                    f"OR d.filename ILIKE :{param_name} "
+                    f"OR c.header_path ILIKE :{param_name} "
+                    f"OR c.content ILIKE :{param_name})"
                 )
                 score_parts.append(
-                    f"(CASE WHEN d.title ILIKE :{param_name} THEN 0.18 ELSE 0 END)"
-                    f" + (CASE WHEN d.filename ILIKE :{param_name} THEN 0.12 ELSE 0 END)"
-                    f" + (CASE WHEN c.content ILIKE :{param_name} THEN 0.05 ELSE 0 END)"
+                    f"(CASE "
+                    f"WHEN d.title ILIKE :{param_name} THEN 0.90 "
+                    f"WHEN d.filename ILIKE :{param_name} THEN 0.80 "
+                    f"WHEN c.header_path ILIKE :{param_name} THEN 0.70 "
+                    f"WHEN c.content ILIKE :{param_name} THEN 0.55 "
+                    f"ELSE 0.0 END)"
                 )
+            scope_clause, scope_params = self._uploaded_scope_predicate(
+                standard_scope,
+                doc_alias="d",
+            )
+            filter_clause, filter_params = self.filter_engine.build_uploaded_sql_predicates(
+                metadata_filter,
+                doc_alias="d",
+                chunk_alias="c",
+            )
+            params.update(scope_params)
+            params.update(filter_params)
             sql = text(
                 f"""
-                WITH matched AS (
-                    SELECT DISTINCT ON (d.id)
-                        c.id::text AS chunk_id,
-                        d.id::text AS document_id,
-                        d.title, d.filename, d.file_type, d.file_size, d.created_at,
-                        COALESCE(d.metadata, '{{}}'::jsonb) || COALESCE(c.metadata, '{{}}'::jsonb) AS metadata,
-                        d.spatial_metadata, v.access_url AS download_url,
-                        c.content,
-                        LEAST(0.95, 0.52 + ({' + '.join(score_parts)})) AS similarity
-                    FROM document_chunks c
-                    JOIN documents d ON d.id = c.document_id
-                    LEFT JOIN document_versions v ON v.id = d.current_version_id
-                    WHERE d.deleted_at IS NULL
-                      AND d.index_status = 'indexed'
-                      AND ({' OR '.join(conditions)})
-                    ORDER BY d.id, similarity DESC, c.chunk_index
-                )
-                SELECT * FROM matched
-                ORDER BY similarity DESC, title
+                SELECT
+                    c.id::text AS chunk_id,
+                    d.id::text AS document_id,
+                    d.title, d.filename, d.file_type, d.file_size, d.created_at,
+                    COALESCE(d.metadata, '{{}}'::jsonb) || COALESCE(c.metadata, '{{}}'::jsonb) AS metadata,
+                    d.spatial_metadata, v.access_url AS download_url,
+                    c.header_path, c.page_number,
+                    c.content,
+                    LEAST(0.95, 0.35 + 0.60 * (({' + '.join(score_parts)}) / :term_count)) AS similarity
+                FROM document_chunks c
+                JOIN documents d ON d.id = c.document_id
+                LEFT JOIN document_versions v ON v.id = d.current_version_id
+                WHERE d.deleted_at IS NULL
+                  AND d.index_status = 'indexed'
+                  AND ({' OR '.join(conditions)})
+                  {scope_clause}
+                  {filter_clause}
+                ORDER BY similarity DESC, d.title, c.chunk_index
                 LIMIT :limit
                 """
             )
@@ -846,74 +1045,133 @@ class PostgresRetrievalAdapter:
     ) -> list[DocumentResult]:
         return await self.filter_engine.spatial_search(spatial_query, top_k)
 
+    async def _policy_vector_search(
+        self,
+        query_embedding: list[float],
+        top_k: int,
+        threshold: float = 0.35,
+        exclude_doc_id: str | None = None,
+        standard_scope: StandardScopeConstraint | None = None,
+        metadata_filter: MetadataFilter | None = None,
+        region_prefixes: set[str] | None = None,
+        deleted_clause: str = (
+            "AND NOT EXISTS ("
+            "SELECT 1 FROM document_overrides dov "
+            "WHERE (dov.doc_id = policy_chunks.id::text OR dov.doc_id = policy_chunks.standard_code) "
+            "AND dov.deleted_at IS NOT NULL)"
+        ),
+    ) -> list[DocumentResult]:
+        embedding_str = str(query_embedding)
+        scope_clause, scope_params = self._standard_scope_predicate(
+            alias="policy_chunks",
+            scope=standard_scope,
+        )
+        filter_clause, filter_params = self.filter_engine.build_policy_sql_predicates(
+            metadata_filter,
+            region_prefixes,
+            alias="policy_chunks",
+        )
+        sql = f"""
+            SELECT
+                id, standard_code, document_name, content,
+                category, keyword, chinese_name, english_name,
+                release_date, implement_date, standard_status,
+                release_unit, charge_unit, draft_unit, application_scope,
+                1 - (embedding <=> CAST(:embedding_str AS vector)) AS similarity
+            FROM policy_chunks
+            WHERE 1 = 1
+            {deleted_clause}
+            {scope_clause}
+            {filter_clause}
+        """
+        params: dict[str, Any] = {
+            "embedding_str": embedding_str,
+            "limit": top_k,
+            **scope_params,
+            **filter_params,
+        }
+        if exclude_doc_id is not None and str(exclude_doc_id).strip():
+            raw_exclude = str(exclude_doc_id).strip()
+            if re.fullmatch(r"-?\d+", raw_exclude):
+                sql += " AND id != :exclude_doc_id "
+                params["exclude_doc_id"] = int(raw_exclude)
+        sql += " ORDER BY embedding <=> CAST(:embedding_str AS vector) LIMIT :limit"
+        async with db_manager.get_postgres_session() as session:
+            result = await session.execute(text(sql), params)
+            rows = result.fetchall()
+
+        return [
+            self._build_policy_chunk_result(
+                row,
+                similarity=float(row.similarity),
+                match_type="vector",
+            )
+            for row in rows
+            if float(row.similarity) >= threshold
+        ]
+
     async def _vector_search(
         self,
         query_embedding: list[float],
         top_k: int,
-        threshold: float = 0.7,
+        threshold: float = 0.35,
         exclude_doc_id: str | None = None,
         standard_scope: StandardScopeConstraint | None = None,
+        metadata_filter: MetadataFilter | None = None,
+        region_prefixes: set[str] | None = None,
     ) -> list[DocumentResult]:
         if not db_manager.postgres_sessionmaker or not query_embedding:
             return []
-        try:
-            embedding_str = str(query_embedding)
-            scope_clause, scope_params = self._standard_scope_predicate(
-                alias="policy_chunks",
-                scope=standard_scope,
+        deleted_clause = """
+            AND NOT EXISTS (
+                SELECT 1 FROM document_overrides dov
+                WHERE (dov.doc_id = policy_chunks.id::text OR dov.doc_id = policy_chunks.standard_code)
+                  AND dov.deleted_at IS NOT NULL
             )
-            sql = f"""
-                SELECT
-                    id, standard_code, document_name, content,
-                    category, keyword, chinese_name, english_name,
-                    release_date, implement_date, standard_status,
-                    release_unit, charge_unit, draft_unit, application_scope,
-                    1 - (embedding <=> CAST(:embedding_str AS vector)) AS similarity
-                FROM policy_chunks
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM document_overrides dov
-                    WHERE (dov.doc_id = policy_chunks.id::text OR dov.doc_id = policy_chunks.standard_code)
-                      AND dov.deleted_at IS NOT NULL
+        """
+        try:
+            policy_coro = self._policy_vector_search(
+                query_embedding=query_embedding,
+                top_k=top_k,
+                threshold=threshold,
+                exclude_doc_id=exclude_doc_id,
+                standard_scope=standard_scope,
+                metadata_filter=metadata_filter,
+                region_prefixes=region_prefixes,
+                deleted_clause=deleted_clause,
+            )
+            uploaded_raw_kwargs: dict[str, Any] = {}
+            if standard_scope is not None:
+                uploaded_raw_kwargs["standard_scope"] = standard_scope
+            if metadata_filter is not None:
+                uploaded_raw_kwargs["metadata_filter"] = metadata_filter
+            uploaded_kwargs = _filter_supported_kwargs(
+                self._uploaded_vector_search,
+                uploaded_raw_kwargs,
+            )
+            policy_outcome, uploaded_outcome = await asyncio.gather(
+                policy_coro,
+                self._uploaded_vector_search(
+                    query_embedding=query_embedding,
+                    top_k=top_k,
+                    threshold=threshold,
+                    exclude_doc_id=exclude_doc_id,
+                    **uploaded_kwargs,
+                ),
+                return_exceptions=True,
+            )
+            if isinstance(policy_outcome, BaseException):
+                raise policy_outcome
+            policy_results = policy_outcome
+            if isinstance(uploaded_outcome, BaseException):
+                logger.warning(
+                    "Uploaded-document vector retrieval unavailable; "
+                    "continuing with policy chunks: %s",
+                    uploaded_outcome.__cause__ or uploaded_outcome,
                 )
-                {scope_clause}
-            """
-            params: dict[str, Any] = {
-                "embedding_str": embedding_str,
-                "limit": top_k,
-                **scope_params,
-            }
-            if exclude_doc_id:
-                sql += " AND id != :exclude_doc_id "
-                params["exclude_doc_id"] = exclude_doc_id
-            sql += " ORDER BY embedding <=> CAST(:embedding_str AS vector) LIMIT :limit"
-            async with db_manager.get_postgres_session() as session:
-                result = await session.execute(text(sql), params)
-                rows = result.fetchall()
-
-            policy_results = [
-                self._build_policy_chunk_result(
-                    row,
-                    similarity=float(row.similarity),
-                    match_type="vector",
-                )
-                for row in rows
-                if float(row.similarity) >= threshold
-            ]
-            uploaded_results: list[DocumentResult] = []
-            if standard_scope is None:
-                try:
-                    uploaded_results = await self._uploaded_vector_search(
-                        query_embedding=query_embedding,
-                        top_k=top_k,
-                        threshold=threshold,
-                        exclude_doc_id=exclude_doc_id,
-                    )
-                except RuntimeError as exc:
-                    logger.warning(
-                        "Uploaded-document vector retrieval unavailable; "
-                        "continuing with policy chunks: %s",
-                        exc.__cause__ or exc,
-                    )
+                uploaded_results: list[DocumentResult] = []
+            else:
+                uploaded_results = uploaded_outcome
             return self._merge_source_results(policy_results, uploaded_results, top_k)
         except Exception as exc:
             raise RuntimeError("vector retrieval unavailable") from exc
@@ -922,13 +1180,37 @@ class PostgresRetrievalAdapter:
         self,
         query_embedding: list[float],
         top_k: int,
-        threshold: float = 0.7,
+        threshold: float = 0.35,
         exclude_doc_id: str | None = None,
+        metadata_filter: MetadataFilter | None = None,
+        standard_scope: StandardScopeConstraint | None = None,
     ) -> list[DocumentResult]:
         if not db_manager.postgres_sessionmaker or not query_embedding:
             return []
+        vector_dim = int(settings.PG_VECTOR_DIMENSION)
+        # Keep the canonical halfvec(2048) expression literal so PostgreSQL uses the
+        # idx_document_chunks_embedding_halfvec expression index and migration contract holds.
+        distance_expr = (
+            "CAST(c.embedding AS halfvec(2048)) <=> CAST(:embedding_str AS halfvec(2048))"
+            if vector_dim == 2048
+            else f"CAST(c.embedding AS halfvec({vector_dim})) <=> CAST(:embedding_str AS halfvec({vector_dim}))"
+        )
         embedding_str = str(query_embedding)
-        params: dict[str, Any] = {"embedding_str": embedding_str, "limit": top_k}
+        scope_clause, scope_params = self._uploaded_scope_predicate(
+            standard_scope,
+            doc_alias="d",
+        )
+        filter_clause, filter_params = self.filter_engine.build_uploaded_sql_predicates(
+            metadata_filter,
+            doc_alias="d",
+            chunk_alias="c",
+        )
+        params: dict[str, Any] = {
+            "embedding_str": embedding_str,
+            "limit": top_k,
+            **scope_params,
+            **filter_params,
+        }
         exclude_clause = ""
         if exclude_doc_id:
             exclude_clause = "AND d.id::text != :exclude_doc_id"
@@ -941,10 +1223,9 @@ class PostgresRetrievalAdapter:
                 d.title, d.filename, d.file_type, d.file_size, d.created_at,
                 COALESCE(d.metadata, '{{}}'::jsonb) || COALESCE(c.metadata, '{{}}'::jsonb) AS metadata,
                 d.spatial_metadata, v.access_url AS download_url,
+                c.header_path, c.page_number,
                 c.content,
-                1 - (
-                    CAST(c.embedding AS halfvec(2048)) <=> CAST(:embedding_str AS halfvec(2048))
-                ) AS similarity
+                1 - ({distance_expr}) AS similarity
             FROM document_chunks c
             JOIN documents d ON d.id = c.document_id
             LEFT JOIN document_versions v ON v.id = d.current_version_id
@@ -952,7 +1233,9 @@ class PostgresRetrievalAdapter:
               AND d.index_status = 'indexed'
               AND c.embedding IS NOT NULL
               {exclude_clause}
-            ORDER BY CAST(c.embedding AS halfvec(2048)) <=> CAST(:embedding_str AS halfvec(2048))
+              {scope_clause}
+              {filter_clause}
+            ORDER BY {distance_expr}
             LIMIT :limit
             """
         )
@@ -972,7 +1255,7 @@ class PostgresRetrievalAdapter:
         except Exception as exc:
             raise RuntimeError("uploaded-document vector retrieval unavailable") from exc
 
-    async def fetch_chunks(self, chunk_ids: list[str]) -> list[RetrievalCandidate]:
+    async def fetch_chunks(self, chunk_ids: Sequence[str]) -> list[RetrievalCandidate]:
         normalized_ids = [str(chunk_id) for chunk_id in chunk_ids if str(chunk_id).strip()]
         if not normalized_ids or not db_manager.postgres_sessionmaker:
             return []
@@ -1022,6 +1305,7 @@ class PostgresRetrievalAdapter:
                     d.title, d.filename, d.file_type, d.file_size, d.created_at,
                     COALESCE(d.metadata, '{}'::jsonb) || COALESCE(c.metadata, '{}'::jsonb) AS metadata,
                     d.spatial_metadata, v.access_url AS download_url,
+                    c.header_path, c.page_number,
                     c.content
                 FROM document_chunks c
                 JOIN documents d ON d.id = c.document_id
@@ -1050,3 +1334,58 @@ class PostgresRetrievalAdapter:
             if candidate_chunk_uid and candidate_chunk_uid not in by_id:
                 by_id[candidate_chunk_uid] = candidate
         return [by_id[chunk_id] for chunk_id in normalized_ids if chunk_id in by_id]
+
+    async def fetch_adjacent_chunks(
+        self,
+        chunk_ids: Sequence[str],
+    ) -> dict[str, dict[str, RetrievalCandidate | None]]:
+        """Resolve ``prev_chunk_uid`` and ``next_chunk_uid`` neighbors for ``document_chunks``."""
+        normalized_ids = [str(chunk_id).strip() for chunk_id in chunk_ids if str(chunk_id).strip()]
+        result_map: dict[str, dict[str, RetrievalCandidate | None]] = {
+            chunk_id: {"prev": None, "next": None} for chunk_id in normalized_ids
+        }
+        if not normalized_ids or not db_manager.postgres_sessionmaker:
+            return result_map
+
+        target_candidates = await self.fetch_chunks(normalized_ids)
+        target_by_id: dict[str, RetrievalCandidate] = {}
+        adjacent_uids: list[str] = []
+        seen_adj: set[str] = set()
+
+        for candidate in target_candidates:
+            target_by_id[candidate.chunk_id] = candidate
+            candidate_uid = candidate.metadata.get("chunk_uid")
+            if candidate_uid:
+                target_by_id.setdefault(str(candidate_uid), candidate)
+
+            for key in ("prev_chunk_uid", "next_chunk_uid"):
+                adj_uid = candidate.metadata.get(key)
+                if adj_uid:
+                    adj_str = str(adj_uid).strip()
+                    if adj_str and adj_str not in seen_adj:
+                        seen_adj.add(adj_str)
+                        adjacent_uids.append(adj_str)
+
+        if not adjacent_uids:
+            return result_map
+
+        adjacent_candidates = await self.fetch_chunks(adjacent_uids)
+        adj_by_id: dict[str, RetrievalCandidate] = {}
+        for candidate in adjacent_candidates:
+            adj_by_id[candidate.chunk_id] = candidate
+            candidate_uid = candidate.metadata.get("chunk_uid")
+            if candidate_uid:
+                adj_by_id.setdefault(str(candidate_uid), candidate)
+
+        for chunk_id in normalized_ids:
+            target = target_by_id.get(chunk_id)
+            if target is None:
+                continue
+            prev_uid = target.metadata.get("prev_chunk_uid")
+            next_uid = target.metadata.get("next_chunk_uid")
+            result_map[chunk_id] = {
+                "prev": adj_by_id.get(str(prev_uid).strip()) if prev_uid else None,
+                "next": adj_by_id.get(str(next_uid).strip()) if next_uid else None,
+            }
+
+        return result_map

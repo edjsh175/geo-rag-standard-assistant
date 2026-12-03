@@ -50,7 +50,7 @@ class GeoQueryCompiler:
             spatial_expr = "ST_SetSRID(ST_GeomFromGeoJSON(:spatial_geometry), 4326)"
             params["spatial_geometry"] = json.dumps(plan.spatial.geometry, separators=(",", ":"))
 
-        selected = plan.select_fields or ["id", "adcode", "region_name"]
+        selected = plan.select_fields or list(schema.default_select_columns)
         returns_geometry = "geometry" in selected
         if plan.operation == "aggregate":
             select_sql = "COUNT(*) AS count"
@@ -59,7 +59,7 @@ class GeoQueryCompiler:
             for field in selected:
                 if field == "geometry":
                     select_parts.append(
-                        "ST_AsGeoJSON(ST_SimplifyPreserveTopology(geometry, 0.001))::json AS geometry"
+                        "ST_AsGeoJSON(ST_SimplifyPreserveTopology(geometry, 0.00001))::json AS geometry"
                     )
                 else:
                     select_parts.append(field)

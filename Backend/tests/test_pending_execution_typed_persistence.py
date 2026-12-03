@@ -267,3 +267,52 @@ async def test_postgres_pending_claim_is_single_consumer():
     assert first is not None
     assert first.token == "claim-1"
     assert second is None
+
+
+@pytest.mark.asyncio
+async def test_pending_execution_roundtrips_geometry_state_without_polluting_request_context():
+    from app.services.agent.geometry_store import GeometryRefStore
+
+    manager = FakePostgresManager()
+    store = PostgresAgentStore(manager=manager)
+    geom_store = GeometryRefStore()
+    ref = geom_store.put(
+        {"type": "Point", "coordinates": [104.06, 30.67]},
+        label="highway:G4202",
+        metadata={"road_class": "expressway"},
+    )
+    assert ref == "geom_01"
+
+    pending = PendingBrowserExecution(
+        token="geom-tok-1",
+        question="渲染图层",
+        turn_id="turn-1",
+        trace_id="trace-1",
+        tool_call_id="browser-call-1",
+        tool_name="locate_map",
+        observations=(),
+        request_context={"compliance_mode": True},
+        reviewer_enabled=False,
+        thinking=False,
+        max_steps=8,
+        steps_used=3,
+        max_elapsed_seconds=60.0,
+        retrieval_constraints=None,
+        main_model_name="model-main",
+        session_id="session-geom",
+        geometry_state=geom_store.export_state(),
+    )
+
+    await store.save_pending_execution("principal-1", pending)
+    saved_ctx = json.loads(manager.session.saved["request_context"])
+    assert "__geometry_store__" in saved_ctx
+    assert saved_ctx["compliance_mode"] is True
+
+    recovered = await store.get_pending_execution("principal-1", "session-geom")
+    assert recovered is not None
+    assert recovered.request_context == {"compliance_mode": True}
+    assert "__geometry_store__" not in recovered.request_context
+
+    restored_store = GeometryRefStore.from_state(recovered.geometry_state)
+    assert restored_store.get("geom_01") == {"type": "Point", "coordinates": [104.06, 30.67]}
+    assert restored_store.get_metadata("geom_01") == {"road_class": "expressway"}

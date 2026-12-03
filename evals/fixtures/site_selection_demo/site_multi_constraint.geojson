@@ -1,0 +1,43 @@
+{
+  "type": "FeatureCollection",
+  "name": "site_multi_constraint",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "site_id": "SL-DEMO-MULTI-01",
+        "name": "双流区拟建项目地块C（高速退距+生态红线多约束样地）",
+        "adcode": "510116",
+        "source_dataset": "SYNTHETIC_DEMO",
+        "expected_status": "CONFLICT"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              103.992607,
+              30.533664
+            ],
+            [
+              103.991818,
+              30.532827
+            ],
+            [
+              103.992628,
+              30.53226
+            ],
+            [
+              103.993417,
+              30.533097
+            ],
+            [
+              103.992607,
+              30.533664
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

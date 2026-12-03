@@ -165,3 +165,75 @@ async def test_geosql_executor_rejects_non_select_even_if_compiled_query_is_cons
         await executor.execute(CompiledGeoQuery(sql="DELETE FROM spatial_regions", params={}))
     with pytest.raises(ValueError, match="one SELECT statement only"):
         await executor.execute(CompiledGeoQuery(sql="SELECT 1; SELECT 2", params={}))
+
+
+def test_geosql_allowlists_spatial_control_features_and_blocks_invalid_columns() -> None:
+    compiler = GeoQueryCompiler()
+    site_poly = {
+        "type": "Polygon",
+        "coordinates": [
+            [[104.0, 30.0], [104.02, 30.0], [104.02, 30.02], [104.0, 30.02], [104.0, 30.0]]
+        ],
+    }
+
+    compiled = compiler.compile(
+        GeoQueryPlan(
+            operation="intersects",
+            target_table="spatial_control_features",
+            select_fields=[
+                "id",
+                "feature_code",
+                "adcode",
+                "category",
+                "name",
+                "road_class",
+                "source_dataset",
+                "geometry",
+            ],
+            filters=[
+                GeoFilter(field="adcode", operator="eq", value="510100"),
+                GeoFilter(field="category", operator="eq", value="highway"),
+            ],
+            spatial=GeoSpatialClause(geometry=site_poly),
+            limit=10,
+        )
+    )
+
+    assert "FROM spatial_control_features" in compiled.sql
+    assert "adcode = :f_0" in compiled.sql
+    assert "category = :f_1" in compiled.sql
+    assert "ST_Intersects(geometry, ST_SetSRID(ST_GeomFromGeoJSON(:spatial_geometry), 4326))" in compiled.sql
+    assert compiled.params["f_0"] == "510100"
+    assert compiled.params["f_1"] == "highway"
+    assert compiled.params["_limit"] == 10
+
+    # Non-allowlisted column must be rejected
+    with pytest.raises(ValueError, match="columns are not allowlisted"):
+        compiler.compile(
+            GeoQueryPlan(
+                operation="select",
+                target_table="spatial_control_features",
+                select_fields=["id", "non_existent_col"],
+            )
+        )
+
+    # Default select_fields fallback should use spatial_control_features default columns
+    compiled_default = compiler.compile(
+        GeoQueryPlan(
+            operation="select",
+            target_table="spatial_control_features",
+            filters=[GeoFilter(field="category", operator="eq", value="river")],
+        )
+    )
+    assert "SELECT id, feature_code, adcode, category, name, road_class, source_dataset FROM spatial_control_features" in compiled_default.sql
+
+    # Filtering on geometry column must be rejected
+    with pytest.raises(ValueError, match="filter columns are not allowlisted"):
+        compiler.compile(
+            GeoQueryPlan(
+                operation="select",
+                target_table="spatial_control_features",
+                select_fields=["id"],
+                filters=[GeoFilter(field="geometry", operator="eq", value="POINT(0 0)")],
+            )
+        )

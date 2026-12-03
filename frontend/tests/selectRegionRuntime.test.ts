@@ -1,7 +1,13 @@
 import { strict as assert } from 'node:assert';
+import Feature from 'ol/Feature';
+import Point from 'ol/geom/Point';
 import { test } from 'vitest';
 
 import { createFrontendExecutor } from '../src/gis/frontendExecutor';
+import {
+  createSelectRegionHandler,
+  resolveRegionFeature,
+} from '../src/components/OpenLayersMap';
 
 test('2d executor delegates select_region to the canonical region selector', async () => {
   const calls: Array<Record<string, string>> = [];
@@ -63,4 +69,43 @@ test('2d executor rejects incomplete select_region payload', async () => {
     }),
     /缺少行政区/,
   );
+});
+
+test('OpenLayers selectRegion resolves province exact match and accepts backend-resolved city/district adcodes', async () => {
+  const sichuan = new Feature({
+    geometry: new Point([104.06, 30.67]),
+    adcode: '510000',
+    name: '四川省',
+  });
+  const selectedRegions: Array<{ adcode: string; name: string } | null> = [];
+  const selectRegion = createSelectRegionHandler(
+    () => [sichuan],
+    (region) => selectedRegions.push(region),
+  );
+
+  // Exact province match
+  const provinceResult = await selectRegion({ adcode: '510000', name: '四川省' });
+  assert.deepEqual(provinceResult, { adcode: '510000', name: '四川省' });
+
+  // District adcode not in province GeoJSON -> accepted and resolves parent province for highlight
+  const districtResult = await selectRegion({ adcode: '510116', name: '双流区' });
+  assert.deepEqual(districtResult, { adcode: '510116', name: '双流区' });
+  const districtResolution = resolveRegionFeature([sichuan], '510116');
+  assert.equal(districtResolution.feature, sichuan);
+  assert.equal(districtResolution.isExactMatch, false);
+
+  // City adcode when province features haven't loaded yet -> still accepted
+  const emptySourceHandler = createSelectRegionHandler(() => [], (region) => selectedRegions.push(region));
+  const cityResult = await emptySourceHandler({ adcode: '510100', name: '成都市' });
+  assert.deepEqual(cityResult, { adcode: '510100', name: '成都市' });
+
+  assert.deepEqual(selectedRegions, [
+    { adcode: '510000', name: '四川省' },
+    { adcode: '510116', name: '双流区' },
+    { adcode: '510100', name: '成都市' },
+  ]);
+
+  // Invalid adcode format or empty name throws UNKNOWN_REGION
+  await assert.rejects(selectRegion({ adcode: 'bad-code', name: '双流区' }), /未知行政区/);
+  await assert.rejects(selectRegion({ adcode: '510116', name: '   ' }), /未知行政区/);
 });

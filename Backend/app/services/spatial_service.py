@@ -4,7 +4,7 @@
 
 import json
 import logging
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Sequence
 import asyncio
 
 from app.core.database import db_manager
@@ -29,6 +29,7 @@ ALLOWED_GEOMETRY_TYPES = frozenset(
 )
 
 MAX_GEOJSON_PAYLOAD_BYTES = 262144  # 256 KB
+MAX_OVERLAY_GEOMETRY_BYTES = 262144  # 256 KB
 
 
 def _validate_coord(coord: Any) -> None:
@@ -358,6 +359,10 @@ class SpatialService:
             SELECT
                 left_geom IS NOT NULL AS left_found,
                 right_geom IS NOT NULL AS right_found,
+                CASE WHEN left_geom IS NULL OR ST_IsEmpty(left_geom) THEN 0
+                    ELSE ST_Area(left_geom::geography) END AS left_area_m2,
+                CASE WHEN right_geom IS NULL OR ST_IsEmpty(right_geom) THEN 0
+                    ELSE ST_Area(right_geom::geography) END AS right_area_m2,
                 CASE WHEN result_geom IS NULL THEN NULL ELSE ST_GeometryType(result_geom) END AS geom_type,
                 CASE WHEN result_geom IS NULL OR ST_IsEmpty(result_geom) THEN 0
                     ELSE ST_NPoints(result_geom) END AS n_points,
@@ -368,7 +373,7 @@ class SpatialService:
                 END AS bbox,
                 CASE
                     WHEN result_geom IS NULL THEN NULL
-                    WHEN ST_NPoints(result_geom) > 100 THEN ST_AsGeoJSON(ST_SimplifyPreserveTopology(result_geom, 0.001))::json
+                    WHEN ST_NPoints(result_geom) > 500 THEN ST_AsGeoJSON(ST_SimplifyPreserveTopology(result_geom, 0.00001))::json
                     ELSE ST_AsGeoJSON(result_geom)::json
                 END AS geometry
             FROM result
@@ -383,25 +388,64 @@ class SpatialService:
         geom = row.get("geometry")
         geom_type = row.get("geom_type")
         bbox = row.get("bbox")
-        area_m2 = float(row.get("area_m2") or 0)
+        left_area_m2 = float(row.get("left_area_m2") or 0.0)
+        area_m2 = float(row.get("area_m2") or 0.0)
 
         geometry_truncated = False
+        geometry_truncation_notice: Optional[str] = None
         if geom is not None:
-            geom_str = json.dumps(geom) if not isinstance(geom, str) else geom
-            if len(geom_str) > 8192:
+            geom_str = json.dumps(geom, ensure_ascii=False) if not isinstance(geom, str) else geom
+            geom_bytes = len(geom_str.encode("utf-8"))
+            if geom_bytes > MAX_OVERLAY_GEOMETRY_BYTES:
                 geom = None
                 geometry_truncated = True
+                geometry_truncation_notice = (
+                    f"Overlay geometry exceeded {MAX_OVERLAY_GEOMETRY_BYTES} bytes "
+                    f"({geom_bytes} bytes) and was omitted from the payload; "
+                    "area metrics and bbox remain authoritative."
+                )
 
-        return {
+        payload: Dict[str, Any] = {
             "operation": operation,
             "geometry_type": geom_type,
             "area_m2": area_m2,
+            "left_area_m2": left_area_m2,
             "bbox": bbox,
             "point_count": n_points,
-            "is_simplified": n_points > 100,
+            "is_simplified": n_points > 500,
             "geometry_truncated": geometry_truncated,
             "geometry": geom,
         }
+        if geometry_truncated and geometry_truncation_notice is not None:
+            payload["geometry_truncation_notice"] = geometry_truncation_notice
+
+        if operation == "intersection":
+            overlap_area_m2 = area_m2
+            overlap_ratio_pct = (
+                round((overlap_area_m2 / left_area_m2) * 100.0, 2)
+                if left_area_m2 > 0.0
+                else 0.0
+            )
+            net_usable_area_m2 = max(0.0, left_area_m2 - overlap_area_m2)
+            payload.update(
+                {
+                    "overlap_area_m2": overlap_area_m2,
+                    "overlap_ratio_pct": overlap_ratio_pct,
+                    "net_usable_area_m2": net_usable_area_m2,
+                    "is_overlapping": overlap_area_m2 > 0.0,
+                }
+            )
+        elif operation == "difference":
+            net_usable_area_m2 = area_m2
+            deducted_area_m2 = max(0.0, left_area_m2 - net_usable_area_m2)
+            payload.update(
+                {
+                    "net_usable_area_m2": net_usable_area_m2,
+                    "deducted_area_m2": deducted_area_m2,
+                }
+            )
+
+        return payload
 
     async def geocode(self, request: GeocodeRequest) -> GeocodeResponse:
         """地理编码（地址转坐标）"""
@@ -455,18 +499,121 @@ class SpatialService:
 
     async def create_buffer(
         self,
-        center: List[float],
-        distance: float,
+        center: Optional[List[float]] = None,
+        distance: Optional[float] = None,
+        *,
+        geometry: Optional[Dict[str, Any]] = None,
+        geometries: Optional[Sequence[Dict[str, Any]]] = None,
+        distance_m: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """基于 PostGIS 真实地理坐标系 (geography) 计算米级缓冲区。"""
+        """基于 PostGIS 真实地理坐标系 (geography) 计算米级缓冲区。
+
+        - 传入 `center` 时保持向后兼容，直接返回缓冲区 GeoJSON 几何体；
+        - 传入 `geometry`（Point/LineString/Polygon 等）时返回结构化结果，含 `geometry`、`distance_m`、`area_m2`、`bbox`；
+        - 传入 `geometries`（多条同类管控要素）时先在 PostGIS 中 `ST_Union` 聚合后再做测地缓冲，并返回 `source_feature_count`。
+        """
+        provided_targets = sum(x is not None for x in (center, geometry, geometries))
+        if provided_targets != 1:
+            raise ValueError("create_buffer requires exactly one of center, geometry, or geometries")
+
+        effective_distance = distance_m if distance_m is not None else distance
+        if effective_distance is None or float(effective_distance) <= 0:
+            raise ValueError("buffer distance must be positive")
+        dist_val = float(effective_distance)
+
+        from sqlalchemy import text
+
+        if geometries is not None:
+            geom_list = list(geometries)
+            if not geom_list:
+                raise ValueError("geometries must be a non-empty sequence")
+            geom_exprs: List[str] = []
+            params: Dict[str, Any] = {"distance": dist_val}
+            for idx, item in enumerate(geom_list):
+                validate_geojson_geometry(item)
+                param_name = f"geojson_{idx}"
+                geom_exprs.append(f"ST_SetSRID(ST_GeomFromGeoJSON(:{param_name}), 4326)")
+                params[param_name] = json.dumps(item, ensure_ascii=False)
+            union_expr = f"ST_Union(ARRAY[{', '.join(geom_exprs)}])"
+            sql = text(
+                f"""
+                WITH buf AS (
+                    SELECT ST_Buffer(
+                        ({union_expr})::geography,
+                        :distance
+                    )::geometry AS geom
+                )
+                SELECT
+                    ST_AsGeoJSON(geom)::json AS geometry,
+                    CASE WHEN geom IS NULL OR ST_IsEmpty(geom) THEN 0
+                        ELSE ST_Area(geom::geography) END AS area_m2,
+                    CASE WHEN geom IS NULL THEN NULL
+                        ELSE json_build_array(ST_XMin(geom), ST_YMin(geom), ST_XMax(geom), ST_YMax(geom))
+                    END AS bbox
+                FROM buf
+                """
+            )
+            async with db_manager.get_postgres_session() as session:
+                row = (await session.execute(sql, params)).mappings().one()
+            geom = row.get("geometry")
+            if geom is None:
+                raise RuntimeError("failed to generate buffer geometry")
+            return {
+                "operation": "buffer",
+                "geometry": geom,
+                "distance_m": dist_val,
+                "area_m2": float(row.get("area_m2") or 0.0),
+                "bbox": row.get("bbox"),
+                "source_feature_count": len(geom_list),
+            }
+
+        if geometry is not None:
+            validate_geojson_geometry(geometry)
+            sql = text(
+                """
+                WITH buf AS (
+                    SELECT ST_Buffer(
+                        ST_SetSRID(ST_GeomFromGeoJSON(:geojson), 4326)::geography,
+                        :distance
+                    )::geometry AS geom
+                )
+                SELECT
+                    ST_AsGeoJSON(geom)::json AS geometry,
+                    CASE WHEN geom IS NULL OR ST_IsEmpty(geom) THEN 0
+                        ELSE ST_Area(geom::geography) END AS area_m2,
+                    CASE WHEN geom IS NULL THEN NULL
+                        ELSE json_build_array(ST_XMin(geom), ST_YMin(geom), ST_XMax(geom), ST_YMax(geom))
+                    END AS bbox
+                FROM buf
+                """
+            )
+            async with db_manager.get_postgres_session() as session:
+                row = (
+                    await session.execute(
+                        sql,
+                        {
+                            "geojson": json.dumps(geometry, ensure_ascii=False),
+                            "distance": dist_val,
+                        },
+                    )
+                ).mappings().one()
+            geom = row.get("geometry")
+            if geom is None:
+                raise RuntimeError("failed to generate buffer geometry")
+            return {
+                "operation": "buffer",
+                "geometry": geom,
+                "distance_m": dist_val,
+                "area_m2": float(row.get("area_m2") or 0.0),
+                "bbox": row.get("bbox"),
+            }
+
+        assert center is not None
         if len(center) < 2:
             raise ValueError("center must contain [lon, lat]")
         lon, lat = float(center[0]), float(center[1])
         if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
             raise ValueError(f"center coordinates out of bounds: [{lon}, {lat}]")
-        if distance <= 0:
-            raise ValueError("buffer distance must be positive")
-        from sqlalchemy import text
 
         sql = text(
             """
@@ -476,7 +623,7 @@ class SpatialService:
             """
         )
         async with db_manager.get_postgres_session() as session:
-            row = (await session.execute(sql, {"lon": lon, "lat": lat, "distance": distance})).mappings().one()
+            row = (await session.execute(sql, {"lon": lon, "lat": lat, "distance": dist_val})).mappings().one()
         geom = row.get("geometry")
         if geom is None:
             raise RuntimeError("failed to generate buffer geometry")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from pathlib import Path
@@ -18,7 +19,7 @@ from app.services.document_chunker import (
     compute_chunk_uid,
     compute_content_hash,
 )
-from app.services.document_parser import DocumentParser
+from app.services.document_parser import DocumentParser, ParsedBlock, ParsedDocument
 from app.services.document_repository import (
     DocumentDeletedConflictError,
     DocumentRepository,
@@ -64,7 +65,16 @@ class MinioDocumentVersionStorage:
         handle.close()
         target = Path(handle.name)
         bucket = payload.get("storage_bucket") or settings.MINIO_BUCKET
-        self.client.fget_object(bucket, payload["storage_key"], str(target))
+        try:
+            await asyncio.to_thread(
+                self.client.fget_object,
+                bucket,
+                payload["storage_key"],
+                str(target),
+            )
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
         return target
 
 
@@ -153,7 +163,14 @@ class DocumentIndexingService:
             await _call_repo("mark_job_running", job_id, "parsing", execution_token=token)
 
             local_path = await self.storage.download_version_to_temp(payload)
-            parsed = self.parser.parse(local_path, payload.get("mime_type"))
+            parse_fn = self.parser.parse
+            if inspect.iscoroutinefunction(parse_fn):
+                parsed = await parse_fn(local_path, payload.get("mime_type"))
+            else:
+                parsed = await asyncio.to_thread(parse_fn, local_path, payload.get("mime_type"))
+                if inspect.isawaitable(parsed):
+                    parsed = await parsed
+            parsed = self._sanitize_parsed_document(parsed)
             if not parsed.markdown.strip():
                 raise UnsupportedDocumentParser("No indexable text was extracted from the document.")
 
@@ -178,7 +195,7 @@ class DocumentIndexingService:
             await _call_repo("update_job_stage", job_id, "embedding", execution_token=token)
 
             embedding_inputs = [
-                self._build_embedding_input(payload, chunk.content)
+                self._strip_nul_str(self._build_embedding_input(payload, self._strip_nul_str(chunk.content) or "")) or ""
                 for chunk in document_chunks
             ]
             embeddings = await self.embedding_provider.embed_texts(embedding_inputs)
@@ -191,15 +208,25 @@ class DocumentIndexingService:
                 await _cancel_or_fail("Document was deleted during embedding.")
                 return
 
-            base_metadata = dict(payload.get("metadata") or {})
+            base_metadata = self._strip_nul_recursive(dict(payload.get("metadata") or {}))
             chunks = []
             total_chunks = len(document_chunks)
+            clean_contents: list[str] = []
+            clean_headers: list[str | None] = []
             uids: list[tuple[str, str]] = []
             for index, chunk in enumerate(document_chunks):
-                c_hash = chunk.content_hash or compute_content_hash(chunk.content)
+                clean_content = self._strip_nul_str(chunk.content) or ""
+                clean_header = self._strip_nul_str(chunk.header_path)
+                clean_contents.append(clean_content)
+                clean_headers.append(clean_header)
+                c_hash = (
+                    chunk.content_hash
+                    if (chunk.content_hash and clean_content == chunk.content)
+                    else compute_content_hash(clean_content)
+                )
                 c_uid = compute_chunk_uid(
                     document_id=payload["document_id"],
-                    section_path=chunk.header_path,
+                    section_path=clean_header,
                     chunk_index=index,
                     content_hash=c_hash,
                 )
@@ -209,31 +236,35 @@ class DocumentIndexingService:
                 chunk_uid, content_hash = uids[index]
                 prev_uid = uids[index - 1][0] if index > 0 else None
                 next_uid = uids[index + 1][0] if index < total_chunks - 1 else None
+                clean_content = clean_contents[index]
+                clean_header = clean_headers[index]
 
-                chunk_metadata = {
-                    **base_metadata,
-                    **dict(parsed.metadata or {}),
-                    "title": payload.get("title") or base_metadata.get("title"),
-                    "filename": payload.get("filename"),
-                    "chunk_uid": chunk_uid,
-                    "content_hash": content_hash,
-                    "section_path": chunk.header_path,
-                    "page_number": chunk.page_number,
-                    "chunk_policy_id": getattr(chunk, "chunk_policy_id", "section_based_v1"),
-                    "content_role": getattr(chunk, "content_role", "prose"),
-                    "prev_chunk_uid": prev_uid,
-                    "next_chunk_uid": next_uid,
-                    "source_element_orders": getattr(chunk, "source_element_orders", []),
-                }
+                chunk_metadata = self._strip_nul_recursive(
+                    {
+                        **base_metadata,
+                        **dict(parsed.metadata or {}),
+                        "title": payload.get("title") or base_metadata.get("title"),
+                        "filename": payload.get("filename"),
+                        "chunk_uid": chunk_uid,
+                        "content_hash": content_hash,
+                        "section_path": clean_header,
+                        "page_number": chunk.page_number,
+                        "chunk_policy_id": getattr(chunk, "chunk_policy_id", "section_based_v1"),
+                        "content_role": getattr(chunk, "content_role", "prose"),
+                        "prev_chunk_uid": prev_uid,
+                        "next_chunk_uid": next_uid,
+                        "source_element_orders": getattr(chunk, "source_element_orders", []),
+                    }
+                )
                 chunks.append(
                     {
                         "id": chunk_uid,
                         "chunk_uid": chunk_uid,
                         "content_hash": content_hash,
                         "chunk_index": index,
-                        "header_path": chunk.header_path,
+                        "header_path": clean_header,
                         "page_number": chunk.page_number,
-                        "content": chunk.content,
+                        "content": clean_content,
                         "metadata": chunk_metadata,
                         "embedding": embeddings[index],
                     }
@@ -269,6 +300,49 @@ class DocumentIndexingService:
         finally:
             if local_path is not None:
                 local_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _strip_nul_str(text: str | None) -> str | None:
+        if text is None:
+            return None
+        return text.replace("\x00", "")
+
+    @classmethod
+    def _strip_nul_recursive(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.replace("\x00", "")
+        if isinstance(value, dict):
+            return {
+                (cls._strip_nul_recursive(k) if isinstance(k, str) else k): cls._strip_nul_recursive(v)
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [cls._strip_nul_recursive(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(cls._strip_nul_recursive(item) for item in value)
+        return value
+
+    @classmethod
+    def _sanitize_parsed_document(cls, parsed: Any) -> ParsedDocument:
+        clean_markdown = (getattr(parsed, "markdown", "") or "").replace("\x00", "")
+        clean_metadata = cls._strip_nul_recursive(dict(getattr(parsed, "metadata", None) or {}))
+        raw_blocks = getattr(parsed, "blocks", None) or []
+        clean_blocks = [
+            ParsedBlock(
+                kind=b.kind,
+                content=(b.content or "").replace("\x00", ""),
+                order=b.order,
+                header_path=cls._strip_nul_str(b.header_path),
+                page_number=b.page_number,
+                metadata=cls._strip_nul_recursive(dict(b.metadata or {})),
+            )
+            for b in raw_blocks
+        ]
+        return ParsedDocument(
+            markdown=clean_markdown,
+            metadata=clean_metadata,
+            blocks=clean_blocks,
+        )
 
     @staticmethod
     def _build_embedding_input(payload: dict[str, Any], chunk: str) -> str:
