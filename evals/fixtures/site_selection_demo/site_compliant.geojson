@@ -1,0 +1,46 @@
+{
+  "type": "FeatureCollection",
+  "name": "site_compliant",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "site_id": "SL-DEMO-COMPLIANT-01",
+        "name": "双流区拟建项目地块B（合规测试样地）",
+        "adcode": "510116",
+        "source_dataset": "SYNTHETIC_DEMO",
+        "reference_feature_code": "OSM-HW-170481284",
+        "reference_feature": "京昆高速",
+        "expected_rule": "公路安全保护条例第十一条（高速公路建筑控制区>=30m）",
+        "expected_status": "COMPLIANT"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              103.994348,
+              30.532446
+            ],
+            [
+              103.993559,
+              30.531609
+            ],
+            [
+              103.994369,
+              30.531043
+            ],
+            [
+              103.995158,
+              30.53188
+            ],
+            [
+              103.994348,
+              30.532446
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}
