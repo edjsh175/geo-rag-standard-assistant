@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,6 +18,9 @@ from app.mcp.compliance_mcp_server import (
     handle_jsonrpc_request,
     list_mcp_tools,
 )
+from app.models.search_models import DocumentResult
+from app.services.rag.contracts import RetrievalCandidate, RetrievalResult
+from app.services.rag.postgres_adapter import PostgresRetrievalAdapter
 
 
 class _StubApplicabilityService:
@@ -291,3 +295,74 @@ async def test_jsonrpc_protocol_initialize_list_call_and_errors() -> None:
     unknown = await handle_jsonrpc_request({"jsonrpc": "2.0", "id": 5, "method": "resources/list"}, services=svc)
     assert unknown is not None
     assert unknown["error"]["code"] == -32601
+
+
+def test_default_services_initializes_real_postgres_retrieval_adapter() -> None:
+    svc = ComplianceMcpServices()
+    port = svc.get_retrieval_port()
+    assert isinstance(port, PostgresRetrievalAdapter)
+
+
+@pytest.mark.asyncio
+async def test_retrieve_kb_formats_real_retrieval_candidate_contract() -> None:
+    doc_policy = DocumentResult(
+        id="chunk-593-11",
+        title="公路安全保护条例（国务院令第593号）",
+        content="属于高速公路的，公路建筑控制区的范围从公路用地外缘起向外的距离标准不少于30米。",
+        similarity=0.91,
+        final_rank_score=0.94,
+        score_kind="rerank",
+        metadata={
+            "chunk_id": "chunk-593-11",
+            "standard_code": "GWY-593",
+            "document_name": "公路安全保护条例（国务院令第593号）",
+            "header_path": "第二章 > 第十一条",
+            "match_type": "hybrid",
+        },
+        file_type="pdf",
+        file_size=1024,
+        upload_time=datetime.now(),
+    )
+    doc_uploaded = DocumentResult(
+        id="doc-u1",
+        title="双流区选址补充说明",
+        content="补充退距要求见第三节。",
+        similarity=0.82,
+        metadata={
+            "chunk_id": "u-chunk-1",
+            "document_id": "doc-u1",
+            "section_path": "第三节 > 退距控制",
+            "match_type": "uploaded_vector",
+        },
+        file_type="md",
+        file_size=512,
+        upload_time=datetime.now(),
+    )
+    real_candidates = (
+        RetrievalCandidate.from_document_result(doc_policy),
+        RetrievalCandidate.from_document_result(doc_uploaded),
+    )
+
+    class _RealContractRetrievalPort:
+        async def retrieve(self, query: Any) -> RetrievalResult:
+            return RetrievalResult(candidates=real_candidates, embedding_available=True)
+
+    svc = ComplianceMcpServices(retrieval_port=_RealContractRetrievalPort())
+    res = await dispatch_mcp_tool(
+        "retrieve_kb",
+        {"query": "高速公路建筑控制区", "adcode": "510116", "top_k": 5},
+        services=svc,
+    )
+    assert res["candidate_count"] == 2
+    first, second = res["candidates"]
+    assert first == {
+        "chunk_id": "chunk-593-11",
+        "standard_code": "GWY-593",
+        "document_name": "公路安全保护条例（国务院令第593号）",
+        "header_path": "第二章 > 第十一条",
+        "content": "属于高速公路的，公路建筑控制区的范围从公路用地外缘起向外的距离标准不少于30米。",
+        "score": 0.94,
+    }
+    assert second["document_name"] == "双流区选址补充说明"
+    assert second["header_path"] == "第三节 > 退距控制"
+    assert second["content"] == "补充退距要求见第三节。"

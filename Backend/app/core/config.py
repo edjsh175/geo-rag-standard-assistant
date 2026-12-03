@@ -55,8 +55,9 @@ class Settings(BaseSettings):
     DEEPSEEK_PROXY: Optional[str] = None
     LLM_REASONING_MODEL: Optional[str] = None
 
-    SIMILARITY_THRESHOLD: float = 0.7
+    SIMILARITY_THRESHOLD: float = 0.35
     TOP_K_RESULTS: int = 10
+    RAG_MAX_CHUNKS_PER_DOC: int = 2
 
     RERANKER_TYPE: str = "local"
     RERANKER_BASE_URL: Optional[str] = None

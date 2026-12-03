@@ -96,3 +96,64 @@ async def test_document_upload_persists_version_job_and_dispatches_indexing() ->
     assert document.indexing_status == "queued"
     assert document.version == 1
     assert datetime.fromisoformat(document.upload_time.isoformat())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("filename", "content_type", "expected_file_type"),
+    [
+        (
+            "indicators.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "xlsx",
+        ),
+        (
+            "macros.xlsm",
+            "application/vnd.ms-excel.sheet.macroenabled.12",
+            "xlsm",
+        ),
+    ],
+)
+async def test_document_upload_accepts_excel_extensions(
+    filename: str,
+    content_type: str,
+    expected_file_type: str,
+) -> None:
+    storage = FakeStorage()
+    repository = FakeRepository()
+    dispatcher = FakeDispatcher()
+    lifecycle = DocumentLifecycleService(repository=repository, dispatcher=dispatcher)
+    service = DocumentService(storage=storage, lifecycle_service=lifecycle, ensure_bucket=False)
+
+    document = await service.upload_document(
+        file_content=b"PK\x03\x04excel-bytes",
+        filename=filename,
+        content_type=content_type,
+        metadata=DocumentMetadata(title="指标表", source="upload", category="指标"),
+        requested_by="admin",
+    )
+
+    assert document.file_type == expected_file_type
+    assert document.filename == filename
+    assert repository.upload_record is not None
+    assert repository.upload_record["file_type"] == expected_file_type
+    assert repository.upload_record["mime_type"] == content_type
+    assert dispatcher.dispatched == [repository.job_record["job_id"]]
+
+
+@pytest.mark.asyncio
+async def test_document_upload_rejects_invalid_mime_for_xlsx() -> None:
+    storage = FakeStorage()
+    repository = FakeRepository()
+    dispatcher = FakeDispatcher()
+    lifecycle = DocumentLifecycleService(repository=repository, dispatcher=dispatcher)
+    service = DocumentService(storage=storage, lifecycle_service=lifecycle, ensure_bucket=False)
+
+    with pytest.raises(ValueError, match="Content-Type 'text/plain' is not allowed for extension '.xlsx'"):
+        await service.upload_document(
+            file_content=b"not-an-excel-file",
+            filename="indicators.xlsx",
+            content_type="text/plain",
+            metadata=DocumentMetadata(title="错误类型", source="upload", category="指标"),
+            requested_by="admin",
+        )

@@ -81,9 +81,9 @@ class ComplianceMcpServices:
 
     def get_retrieval_port(self) -> Any:
         if self.retrieval_port is None:
-            from app.services.rag.factory import build_default_retrieval_port
+            from app.services.rag.postgres_adapter import PostgresRetrievalAdapter
 
-            self.retrieval_port = build_default_retrieval_port()
+            self.retrieval_port = PostgresRetrievalAdapter()
         return self.retrieval_port
 
 
@@ -258,13 +258,24 @@ async def _handle_retrieve_kb(
         if isinstance(item, Mapping):
             candidates.append(dict(item))
         else:
+            raw_meta = getattr(item, "metadata", None)
+            meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+            item_text = getattr(item, "text", None)
             candidates.append(
                 {
                     "chunk_id": getattr(item, "chunk_id", None),
-                    "standard_code": getattr(item, "standard_code", None),
-                    "document_name": getattr(item, "document_name", None),
-                    "header_path": getattr(item, "header_path", None),
-                    "content": getattr(item, "content", None),
+                    "standard_code": meta.get("standard_code") or getattr(item, "standard_code", None),
+                    "document_name": (
+                        meta.get("document_name")
+                        or getattr(item, "title", None)
+                        or getattr(item, "document_name", None)
+                    ),
+                    "header_path": (
+                        meta.get("header_path")
+                        or meta.get("section_path")
+                        or getattr(item, "header_path", None)
+                    ),
+                    "content": item_text if item_text is not None else getattr(item, "content", None),
                     "score": getattr(item, "score", None),
                 }
             )

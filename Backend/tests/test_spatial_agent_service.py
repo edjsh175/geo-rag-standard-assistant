@@ -52,7 +52,7 @@ async def test_overlay_returns_bounded_facts_and_truncates_oversized_geometry(mo
                 "left_found": True,
                 "right_found": True,
                 "geom_type": "ST_Polygon",
-                "n_points": 500,
+                "n_points": 501,
                 "area_m2": 1500000.0,
                 "bbox": [103.9, 30.5, 104.2, 30.8],
                 "geometry": {"type": "Polygon", "coordinates": [[[103.9, 30.5], [104.2, 30.5], [104.2, 30.8], [103.9, 30.8], [103.9, 30.5]]]},
@@ -82,7 +82,7 @@ async def test_overlay_returns_bounded_facts_and_truncates_oversized_geometry(mo
     assert res["geometry_type"] == "ST_Polygon"
     assert res["area_m2"] == 1500000.0
     assert res["bbox"] == [103.9, 30.5, 104.2, 30.8]
-    assert res["point_count"] == 500
+    assert res["point_count"] == 501
     assert res["is_simplified"] is True
     assert res["geometry_truncated"] is False
     assert res["geometry"] is not None

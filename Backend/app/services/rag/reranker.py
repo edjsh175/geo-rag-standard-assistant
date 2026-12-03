@@ -2,47 +2,26 @@
 
 from __future__ import annotations
 
-import logging
-import re
 from abc import ABC, abstractmethod
+import inspect
+import json
+import logging
 from typing import Any, Optional
 import urllib.request
-import json
+
+import httpx
 
 from app.models.search_models import DocumentResult, MetadataFilter, SpatialFilter
-from app.services.document_asset_service import DocumentAssetService
+from app.services.rag.text_utils import (
+    COMPACT_STANDARD_CODE_PATTERN,
+    QUERY_STOP_WORDS,
+    STANDARD_CODE_QUERY_PATTERN,
+    extract_standard_code,
+    normalize_standard_code,
+    tokenize_query,
+)
 
 logger = logging.getLogger(__name__)
-
-STANDARD_CODE_QUERY_PATTERN = re.compile(
-    r"""
-    (?P<code>
-        [A-Z]{1,6}\d{0,4}
-        (?:\s*[/_]\s*[A-Z])?
-        (?:\s*[-_/]?\s*\d+(?:\.\d+)*)+
-        \s*[-—]\s*\d{4}
-    )
-    """,
-    re.VERBOSE,
-)
-COMPACT_STANDARD_CODE_PATTERN = re.compile(r"^[A-Z]{2,10}\d{6,}$")
-QUERY_STOP_WORDS = {
-    "查一下",
-    "查询",
-    "检索",
-    "有哪些",
-    "哪些",
-    "相关",
-    "标准",
-    "规范",
-    "一下",
-    "请",
-    "的",
-    "有",
-    "吗",
-    "和",
-    "与",
-}
 
 
 class BaseReranker(ABC):
@@ -58,6 +37,27 @@ class BaseReranker(ABC):
         spatial_filter: Optional[SpatialFilter] = None,
     ) -> list[DocumentResult]:
         """Rerank candidates and return top_k results."""
+
+    async def arerank(
+        self,
+        query: str,
+        results: list[DocumentResult],
+        top_k: int,
+        metadata_filter: Optional[MetadataFilter] = None,
+        spatial_filter: Optional[SpatialFilter] = None,
+    ) -> list[DocumentResult]:
+        """Asynchronously rerank candidates and return top_k results."""
+        return self.rerank(
+            query=query,
+            results=results,
+            top_k=top_k,
+            metadata_filter=metadata_filter,
+            spatial_filter=spatial_filter,
+        )
+
+    async def aclose(self) -> None:
+        """Release any underlying async client resources."""
+        return None
 
 
 class RagReranker(BaseReranker):
@@ -76,14 +76,30 @@ class RagReranker(BaseReranker):
 
         query_standard_code = self._extract_standard_code_query(query)
         query_terms = self._extract_query_terms(query)
-        scored_results: list[tuple[float, int, DocumentResult]] = []
 
-        for index, result in enumerate(results):
-            base_score = float(
+        raw_bases = [
+            float(
                 result.final_rank_score
                 if getattr(result, "final_rank_score", None) is not None
                 else result.similarity
             )
+            for result in results
+        ]
+        is_rrf_scale = any(
+            getattr(result, "score_kind", None) == "rrf"
+            or getattr(result, "rrf_score", None) is not None
+            or (result.metadata or {}).get("score_kind") == "rrf"
+            or (result.metadata or {}).get("rrf_score") is not None
+            for result in results
+        )
+        if is_rrf_scale:
+            base_scores = self._min_max_normalize(raw_bases, low=0.35, high=1.0, equal_value=0.7)
+        else:
+            base_scores = raw_bases
+
+        scored_results: list[tuple[float, int, DocumentResult]] = []
+
+        for index, (result, base_score) in enumerate(zip(results, base_scores)):
             score = base_score
             reasons: list[str] = []
 
@@ -100,17 +116,19 @@ class RagReranker(BaseReranker):
                     score += 0.35
                     reasons.append("standard_code_partial")
 
-            term_matches = self._count_query_term_matches(result, query_terms)
-            if term_matches:
-                score += min(0.4, term_matches * 0.05)
-                reasons.append("query_term_match")
+            if query_terms:
+                term_matches = self._count_query_term_matches(result, query_terms)
+                if term_matches:
+                    coverage_ratio = min(1.0, term_matches / len(query_terms))
+                    score += 0.25 * coverage_ratio
+                    reasons.append("query_term_match")
 
             if metadata_filter and result.metadata.get("metadata_filter_match"):
-                score += 0.2
+                score += 0.10
                 reasons.append("metadata_filter_match")
 
             if spatial_filter and result.metadata.get("spatial_filter_match"):
-                score += 0.2
+                score += 0.10
                 reasons.append("spatial_filter_match")
 
             rerank_val = round(score, 6)
@@ -129,23 +147,25 @@ class RagReranker(BaseReranker):
         scored_results.sort(key=lambda item: (-item[0], item[1]))
         return [item[2] for item in scored_results[:top_k]]
 
+    @staticmethod
+    def _min_max_normalize(
+        scores: list[float],
+        *,
+        low: float = 0.35,
+        high: float = 1.0,
+        equal_value: float = 0.7,
+    ) -> list[float]:
+        if not scores:
+            return []
+        min_score = min(scores)
+        max_score = max(scores)
+        span = max_score - min_score
+        if span <= 1e-12:
+            return [equal_value for _ in scores]
+        return [low + (high - low) * ((s - min_score) / span) for s in scores]
+
     def _extract_standard_code_query(self, query: str) -> Optional[str]:
-        upper_query = (query or "").upper().strip()
-        if not upper_query:
-            return None
-
-        match = STANDARD_CODE_QUERY_PATTERN.search(upper_query)
-        if match:
-            normalized = DocumentAssetService.normalize_standard_code(match.group("code"))
-            if normalized:
-                return normalized
-
-        compact_query = re.sub(r"[^0-9A-Z]+", "", upper_query)
-        if COMPACT_STANDARD_CODE_PATTERN.fullmatch(compact_query) and compact_query[-4:].isdigit():
-            normalized = DocumentAssetService.normalize_standard_code(compact_query)
-            if normalized:
-                return normalized
-        return None
+        return extract_standard_code(query)
 
     def _get_standard_code_match_type(
         self,
@@ -154,7 +174,7 @@ class RagReranker(BaseReranker):
     ) -> str:
         if not query_standard_code or not result_standard_code:
             return "none"
-        normalized_result_code = DocumentAssetService.normalize_standard_code(result_standard_code)
+        normalized_result_code = normalize_standard_code(result_standard_code)
         if not normalized_result_code:
             return "none"
         if normalized_result_code == query_standard_code:
@@ -164,11 +184,7 @@ class RagReranker(BaseReranker):
         return "none"
 
     def _extract_query_terms(self, query: str) -> list[str]:
-        compact_query = re.sub(r"\s+", "", query or "")
-        for word in QUERY_STOP_WORDS:
-            compact_query = compact_query.replace(word, "")
-        terms = re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]{2,}", compact_query)
-        return [term.lower() for term in terms if term and term not in QUERY_STOP_WORDS]
+        return [term.lower() for term in tokenize_query(query)]
 
     def _count_query_term_matches(self, result: DocumentResult, query_terms: list[str]) -> int:
         if not query_terms:
@@ -212,6 +228,74 @@ class RemoteHttpReranker(BaseReranker):
         self.timeout = timeout
         self.model_name = model_name
         self.fallback_reranker = fallback_reranker or RagReranker()
+        self._async_client: httpx.AsyncClient | None = None
+
+    def _get_async_client(self) -> httpx.AsyncClient:
+        if self._async_client is None or self._async_client.is_closed:
+            self._async_client = httpx.AsyncClient(
+                timeout=self.timeout,
+                trust_env=False,
+            )
+        return self._async_client
+
+    async def aclose(self) -> None:
+        if self._async_client is not None and not self._async_client.is_closed:
+            await self._async_client.aclose()
+        self._async_client = None
+
+    def _build_payload(
+        self,
+        query: str,
+        results: list[DocumentResult],
+        top_k: int,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "query": query,
+            "documents": [r.content or r.title for r in results],
+            "top_k": top_k,
+        }
+        if self.model_name:
+            payload["model"] = self.model_name
+        return payload
+
+    @staticmethod
+    def _parse_rerank_response(data: Any) -> list[tuple[int, float]]:
+        # Parse TEI format: [{"index": int, "score": float}, ...]
+        if isinstance(data, list):
+            return [(int(item["index"]), float(item["score"])) for item in data]
+        if isinstance(data, dict) and "results" in data:
+            return [
+                (int(item["index"]), float(item["score"])) for item in data["results"]
+            ]
+        if isinstance(data, dict) and "scores" in data:
+            ranked_items = [(idx, float(score)) for idx, score in enumerate(data["scores"])]
+            ranked_items.sort(key=lambda x: x[1], reverse=True)
+            return ranked_items
+        raise ValueError(f"Unrecognized reranker response format: {data}")
+
+    @staticmethod
+    def _apply_remote_scores(
+        results: list[DocumentResult],
+        ranked_items: list[tuple[int, float]],
+        top_k: int,
+    ) -> list[DocumentResult]:
+        reranked_docs: list[DocumentResult] = []
+        for idx, score in ranked_items[:top_k]:
+            if 0 <= idx < len(results):
+                doc = results[idx]
+                rerank_val = round(float(score), 6)
+                doc.metadata["remote_rerank_score"] = rerank_val
+                doc.metadata["rerank_score"] = rerank_val
+                doc.metadata["final_rank_score"] = rerank_val
+                doc.metadata["score_kind"] = "rerank"
+                try:
+                    doc.rerank_score = rerank_val
+                    doc.final_rank_score = rerank_val
+                    doc.score_kind = "rerank"
+                except Exception:
+                    pass
+                reranked_docs.append(doc)
+        return reranked_docs
 
     def rerank(
         self,
@@ -225,13 +309,7 @@ class RemoteHttpReranker(BaseReranker):
             return []
 
         endpoint = f"{self.base_url}/rerank"
-        payload = {
-            "query": query,
-            "documents": [r.content or r.title for r in results],
-            "top_k": top_k,
-        }
-        if self.model_name:
-            payload["model"] = self.model_name
+        payload = self._build_payload(query, results, top_k)
 
         try:
             req = urllib.request.Request(
@@ -243,39 +321,8 @@ class RemoteHttpReranker(BaseReranker):
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
 
-            # Parse TEI format: [{"index": int, "score": float}, ...]
-            if isinstance(data, list):
-                ranked_items: list[tuple[int, float]] = []
-                for item in data:
-                    ranked_items.append((int(item["index"]), float(item["score"])))
-            elif isinstance(data, dict) and "results" in data:
-                ranked_items = [
-                    (int(item["index"]), float(item["score"])) for item in data["results"]
-                ]
-            elif isinstance(data, dict) and "scores" in data:
-                ranked_items = list(enumerate(data["scores"]))
-                ranked_items.sort(key=lambda x: x[1], reverse=True)
-            else:
-                raise ValueError(f"Unrecognized reranker response format: {data}")
-
-            reranked_docs: list[DocumentResult] = []
-            for idx, score in ranked_items[:top_k]:
-                if 0 <= idx < len(results):
-                    doc = results[idx]
-                    rerank_val = round(float(score), 6)
-                    doc.metadata["remote_rerank_score"] = rerank_val
-                    doc.metadata["rerank_score"] = rerank_val
-                    doc.metadata["final_rank_score"] = rerank_val
-                    doc.metadata["score_kind"] = "rerank"
-                    try:
-                        doc.rerank_score = rerank_val
-                        doc.final_rank_score = rerank_val
-                        doc.score_kind = "rerank"
-                    except Exception:
-                        pass
-                    reranked_docs.append(doc)
-
-            return reranked_docs
+            ranked_items = self._parse_rerank_response(data)
+            return self._apply_remote_scores(results, ranked_items, top_k)
 
         except Exception as exc:
             logger.warning(
@@ -283,6 +330,50 @@ class RemoteHttpReranker(BaseReranker):
                 endpoint,
                 exc,
             )
+            return self.fallback_reranker.rerank(
+                query=query,
+                results=results,
+                top_k=top_k,
+                metadata_filter=metadata_filter,
+                spatial_filter=spatial_filter,
+            )
+
+    async def arerank(
+        self,
+        query: str,
+        results: list[DocumentResult],
+        top_k: int,
+        metadata_filter: Optional[MetadataFilter] = None,
+        spatial_filter: Optional[SpatialFilter] = None,
+    ) -> list[DocumentResult]:
+        if not results:
+            return []
+
+        endpoint = f"{self.base_url}/rerank"
+        payload = self._build_payload(query, results, top_k)
+
+        try:
+            client = self._get_async_client()
+            response = await client.post(endpoint, json=payload)
+            response.raise_for_status()
+            data = response.json()
+            ranked_items = self._parse_rerank_response(data)
+            return self._apply_remote_scores(results, ranked_items, top_k)
+        except Exception as exc:
+            logger.warning(
+                "Remote HTTP reranker failed (%s); falling back to local reranker: %s",
+                endpoint,
+                exc,
+            )
+            fallback_arerank = getattr(self.fallback_reranker, "arerank", None)
+            if inspect.iscoroutinefunction(fallback_arerank):
+                return await fallback_arerank(
+                    query=query,
+                    results=results,
+                    top_k=top_k,
+                    metadata_filter=metadata_filter,
+                    spatial_filter=spatial_filter,
+                )
             return self.fallback_reranker.rerank(
                 query=query,
                 results=results,

@@ -10,5 +10,4 @@ __all__ = [
     "SpatialService",
     "DocumentService",
     "DocumentAssetService",
-    "VectorService"
 ]

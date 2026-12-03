@@ -391,7 +391,7 @@ async def test_overlay_intersection_and_difference_compliance_metrics(
 async def test_overlay_truncation_emits_explicit_notice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    huge_ring = [[104.0 + (i * 0.0001), 30.0 + (i * 0.0001)] for i in range(1500)]
+    huge_ring = [[104.0 + (i * 0.00001), 30.0 + (i * 0.00001)] for i in range(13000)]
     huge_ring.append(huge_ring[0])
     huge_poly = {"type": "Polygon", "coordinates": [huge_ring]}
 
@@ -407,7 +407,7 @@ async def test_overlay_truncation_emits_explicit_notice(
                     "left_area_m2": 50000.0,
                     "right_area_m2": 50000.0,
                     "geom_type": "ST_Polygon",
-                    "n_points": 1501,
+                    "n_points": 13001,
                     "area_m2": 10000.0,
                     "bbox": [104.0, 30.0, 104.2, 30.2],
                     "geometry": huge_poly,
@@ -423,7 +423,7 @@ async def test_overlay_truncation_emits_explicit_notice(
     assert res["geometry"] is None
     assert res["geometry_truncated"] is True
     assert "geometry_truncation_notice" in res
-    assert "16384" in res["geometry_truncation_notice"]
+    assert "262144" in res["geometry_truncation_notice"]
 
 
 def test_spatial_control_features_migration_and_tool_spec() -> None:

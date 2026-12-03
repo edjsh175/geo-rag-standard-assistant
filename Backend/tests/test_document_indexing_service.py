@@ -141,3 +141,92 @@ async def test_indexing_service_does_not_retry_unsupported_parser(tmp_path) -> N
             "retrying": False,
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_indexing_service_strips_nul_bytes_and_offloads_sync_io(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from app.services import document_indexing_service as idx_mod
+
+    local_path = tmp_path / "dirty.pdf"
+    local_path.write_bytes(b"fake pdf")
+
+    thread_calls: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def spy_to_thread(func, *args, **kwargs):
+        thread_calls.append(getattr(func, "__name__", str(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(idx_mod.asyncio, "to_thread", spy_to_thread)
+
+    class NulParser:
+        def parse(self, path: Path, content_type: str):
+            return ParsedDocument(
+                markdown="# 第一章\x00\n\n含空字节\x00的正文。",
+                metadata={"parser": "fake", "note": "meta\x00value"},
+            )
+
+    class NulChunker:
+        def chunk(self, document: ParsedDocument) -> list[DocumentChunk]:
+            assert "\x00" not in document.markdown
+            assert "\x00" not in document.metadata["note"]
+            return [
+                DocumentChunk(
+                    content=document.markdown + "\x00",
+                    header_path="第一章\x00",
+                    page_number=1,
+                )
+            ]
+
+    class SpyEmbeddings:
+        def __init__(self) -> None:
+            self.inputs: list[str] = []
+
+        async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+            self.inputs.extend(texts)
+            return [[0.2, 0.4, 0.6] for _ in texts]
+
+    # Verify MinioDocumentVersionStorage offloads fget_object via asyncio.to_thread
+    storage = idx_mod.MinioDocumentVersionStorage.__new__(idx_mod.MinioDocumentVersionStorage)
+
+    class _FakeMinioClient:
+        def fget_object(self, bucket: str, key: str, dest: str) -> None:
+            Path(dest).write_bytes(b"downloaded")
+
+    storage.client = _FakeMinioClient()
+    downloaded = await storage.download_version_to_temp(
+        {"storage_bucket": "b", "storage_key": "uploads/doc-1/dirty.pdf", "filename": "dirty.pdf"}
+    )
+    assert downloaded.exists()
+    downloaded.unlink(missing_ok=True)
+    assert "fget_object" in thread_calls
+
+    repository = FakeRepository()
+    emb = SpyEmbeddings()
+    service = DocumentIndexingService(
+        repository=repository,
+        storage=FakeStorage(local_path),
+        parser=NulParser(),
+        chunker=NulChunker(),
+        embedding_provider=emb,
+    )
+
+    # Align FakeStorage assertion key
+    local_planning = tmp_path / "planning.md"
+    local_planning.write_text("x", encoding="utf-8")
+    service.storage = FakeStorage(local_planning)
+
+    await service.run_job("job-1")
+
+    assert "parse" in thread_calls
+    assert repository.succeeded is True
+    assert all("\x00" not in text for text in emb.inputs)
+    chunk = repository.chunks[0]
+    assert "\x00" not in chunk["content"]
+    assert "\x00" not in (chunk["header_path"] or "")
+    assert "\x00" not in chunk["metadata"]["note"]
+    assert chunk["content"] == "# 第一章\n\n含空字节的正文。"
+    assert chunk["header_path"] == "第一章"

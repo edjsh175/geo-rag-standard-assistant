@@ -15,6 +15,13 @@ from sqlalchemy import text
 
 from app.core.database import db_manager
 from app.models.search_models import DocumentResult, MetadataFilter, SpatialFilter
+from app.services.rag.text_utils import (
+    ADCODE_PREFIXES,
+    REGION_STANDARD_PREFIXES,
+    extract_region_prefixes,
+    normalize_standard_code,
+    region_aliases,
+)
 
 
 def haversine_distance_meters(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
@@ -32,41 +39,22 @@ def haversine_distance_meters(lon1: float, lat1: float, lon2: float, lat2: float
 
 logger = logging.getLogger(__name__)
 
-REGION_STANDARD_PREFIXES = {
-    "北京市": "DB11",
-    "天津市": "DB12",
-    "河北省": "DB13",
-    "山西省": "DB14",
-    "内蒙古自治区": "DB15",
-    "辽宁省": "DB21",
-    "吉林省": "DB22",
-    "黑龙江省": "DB23",
-    "上海市": "DB31",
-    "江苏省": "DB32",
-    "浙江省": "DB33",
-    "安徽省": "DB34",
-    "福建省": "DB35",
-    "江西省": "DB36",
-    "山东省": "DB37",
-    "河南省": "DB41",
-    "湖北省": "DB42",
-    "湖南省": "DB43",
-    "广东省": "DB44",
-    "广西壮族自治区": "DB45",
-    "海南省": "DB46",
-    "重庆市": "DB50",
-    "四川省": "DB51",
-    "贵州省": "DB52",
-    "云南省": "DB53",
-    "西藏自治区": "DB54",
-    "陕西省": "DB61",
-    "甘肃省": "DB62",
-    "青海省": "DB63",
-    "宁夏回族自治区": "DB64",
-    "新疆维吾尔自治区": "DB65",
-}
+_SQL_ALIAS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-ADCODE_PREFIXES = {prefix.removeprefix("DB"): prefix for prefix in REGION_STANDARD_PREFIXES.values()}
+_POLICY_CUSTOM_COLUMN_MAP: dict[str, str] = {
+    "category": "category",
+    "charge_unit": "charge_unit",
+    "chinese_name": "chinese_name",
+    "document_name": "document_name",
+    "draft_unit": "draft_unit",
+    "english_name": "english_name",
+    "implement_date": "implement_date",
+    "keyword": "keyword",
+    "release_date": "release_date",
+    "release_unit": "release_unit",
+    "standard_code": "standard_code",
+    "standard_status": "standard_status",
+}
 
 ALLOWED_CUSTOM_FILTER_KEYS = {
     "category",
@@ -277,9 +265,10 @@ class RagFilterEngine:
             DocumentResult(
                 id=row.id,
                 title=row.document_name,
-                content=row.content[:500] if row.content else "",
+                content=row.content or "",
                 similarity=0.7,
                 metadata={
+                    "chunk_id": str(row.id),
                     "standard_code": row.standard_code,
                     "document_name": row.document_name,
                     "match_type": "region_standard_scope",
@@ -301,19 +290,7 @@ class RagFilterEngine:
         return await self.spatial_search(spatial_query, top_k)
 
     def get_region_prefixes_for_text(self, value: str) -> set[str]:
-        compact = self._normalize_text(value)
-        if not compact:
-            return set()
-
-        prefixes: set[str] = set()
-        if compact[:2].isdigit() and compact[:2] in ADCODE_PREFIXES:
-            prefixes.add(ADCODE_PREFIXES[compact[:2]])
-
-        for region_name, prefix in REGION_STANDARD_PREFIXES.items():
-            aliases = self._region_aliases(region_name)
-            if any(alias and alias in compact for alias in aliases):
-                prefixes.add(prefix)
-        return prefixes
+        return extract_region_prefixes(value)
 
     async def _lookup_region_prefixes_by_text(self, spatial_query: str) -> set[str]:
         if not db_manager.postgres_sessionmaker:
@@ -453,19 +430,294 @@ class RagFilterEngine:
         return re.sub(r"\s+", "", value or "").lower()
 
     def _normalize_standard_code(self, value: str) -> str:
-        return re.sub(r"[^0-9a-z]+", "", value.lower())
+        return normalize_standard_code(value)
 
     def _region_aliases(self, name: str) -> list[str]:
-        if not name:
+        return region_aliases(name)
+
+    def build_policy_sql_predicates(
+        self,
+        metadata_filter: Optional[MetadataFilter] = None,
+        region_prefixes: Optional[Iterable[str]] = None,
+        *,
+        alias: str = "policy_chunks",
+    ) -> tuple[str, dict[str, Any]]:
+        """Build safe parameterized SQL WHERE fragments for ``policy_chunks``."""
+        if not _SQL_ALIAS_RE.fullmatch(alias):
+            raise ValueError("invalid SQL alias")
+
+        clauses: list[str] = []
+        params: dict[str, Any] = {}
+        norm_code_expr = (
+            f"REGEXP_REPLACE(LOWER(COALESCE({alias}.standard_code, '')), '[^a-z0-9]+', '', 'g')"
+        )
+
+        if metadata_filter is not None:
+            if metadata_filter.document_type:
+                raw_dt = str(metadata_filter.document_type).strip()
+                if raw_dt:
+                    params["pf_doc_type"] = f"%{raw_dt}%"
+                    params["pf_doc_type_ext"] = f"%.{raw_dt.lstrip('.')}"
+                    clauses.append(
+                        f"('标准规范' ILIKE :pf_doc_type "
+                        f"OR COALESCE({alias}.category, '') ILIKE :pf_doc_type "
+                        f"OR COALESCE({alias}.document_name, '') ILIKE :pf_doc_type_ext)"
+                    )
+
+            if metadata_filter.source:
+                raw_src = str(metadata_filter.source).strip()
+                if raw_src:
+                    params["pf_source"] = f"%{raw_src}%"
+                    clauses.append(
+                        f"(COALESCE({alias}.release_unit, '') ILIKE :pf_source "
+                        f"OR COALESCE({alias}.charge_unit, '') ILIKE :pf_source "
+                        f"OR COALESCE({alias}.draft_unit, '') ILIKE :pf_source)"
+                    )
+
+            if metadata_filter.year is not None:
+                params["pf_year"] = f"%{int(metadata_filter.year)}%"
+                clauses.append(
+                    f"(COALESCE({alias}.release_date, '') LIKE :pf_year "
+                    f"OR COALESCE({alias}.implement_date, '') LIKE :pf_year)"
+                )
+
+            if metadata_filter.region:
+                region_str = str(metadata_filter.region).strip()
+                if region_str:
+                    region_or: list[str] = []
+                    for idx, prefix in enumerate(sorted(extract_region_prefixes(region_str))):
+                        p_name = f"pf_reg_prefix_{idx}"
+                        params[p_name] = f"{normalize_standard_code(prefix)}%"
+                        region_or.append(f"{norm_code_expr} LIKE :{p_name}")
+                    for idx, r_alias in enumerate(region_aliases(region_str)):
+                        a_name = f"pf_reg_alias_{idx}"
+                        params[a_name] = f"%{r_alias}%"
+                        region_or.append(
+                            f"(COALESCE({alias}.document_name, '') ILIKE :{a_name} "
+                            f"OR COALESCE({alias}.chinese_name, '') ILIKE :{a_name} "
+                            f"OR COALESCE({alias}.content, '') ILIKE :{a_name})"
+                        )
+                    if region_or:
+                        clauses.append(f"({' OR '.join(region_or)})")
+
+            if metadata_filter.keywords:
+                for idx, kw in enumerate(metadata_filter.keywords):
+                    kw_text = re.sub(r"\s+", "%", str(kw).strip())
+                    if not kw_text:
+                        continue
+                    k_name = f"pf_kw_{idx}"
+                    params[k_name] = f"%{kw_text}%"
+                    clauses.append(
+                        f"(COALESCE({alias}.standard_code, '') || ' ' "
+                        f"|| COALESCE({alias}.document_name, '') || ' ' "
+                        f"|| COALESCE({alias}.chinese_name, '') || ' ' "
+                        f"|| COALESCE({alias}.keyword, '') || ' ' "
+                        f"|| COALESCE({alias}.category, '') || ' ' "
+                        f"|| COALESCE({alias}.release_unit, '') || ' ' "
+                        f"|| COALESCE({alias}.content, '')) ILIKE :{k_name}"
+                    )
+
+            for cf_idx, (key, expected) in enumerate(
+                sorted((metadata_filter.custom_filters or {}).items())
+            ):
+                if key not in ALLOWED_CUSTOM_FILTER_KEYS:
+                    logger.warning("Ignoring unsafe custom metadata filter key: %s", key)
+                    return " AND 1 = 0 ", {}
+                values = self._raw_expected_values(expected)
+                if not values:
+                    continue
+                val_or: list[str] = []
+                for v_idx, val in enumerate(values):
+                    p_name = f"pf_cf_{cf_idx}_{v_idx}"
+                    if key in _POLICY_CUSTOM_COLUMN_MAP:
+                        col = _POLICY_CUSTOM_COLUMN_MAP[key]
+                        params[p_name] = f"%{val}%"
+                        val_or.append(f"COALESCE({alias}.{col}, '') ILIKE :{p_name}")
+                    elif key == "keywords":
+                        params[p_name] = f"%{val}%"
+                        val_or.append(f"COALESCE({alias}.keyword, '') ILIKE :{p_name}")
+                    elif key == "source":
+                        params[p_name] = f"%{val}%"
+                        val_or.append(
+                            f"(COALESCE({alias}.release_unit, '') ILIKE :{p_name} "
+                            f"OR COALESCE({alias}.charge_unit, '') ILIKE :{p_name} "
+                            f"OR COALESCE({alias}.draft_unit, '') ILIKE :{p_name})"
+                        )
+                    elif key == "document_type":
+                        params[p_name] = f"%{val}%"
+                        val_or.append(
+                            f"('标准规范' ILIKE :{p_name} OR COALESCE({alias}.category, '') ILIKE :{p_name})"
+                        )
+                    elif key == "type":
+                        params[p_name] = f"%{val}%"
+                        val_or.append(f"COALESCE({alias}.category, '') ILIKE :{p_name}")
+                    elif key == "file_type":
+                        params[p_name] = f"%.{val.lstrip('.')}"
+                        val_or.append(f"COALESCE({alias}.document_name, '') ILIKE :{p_name}")
+                    elif key == "year":
+                        params[p_name] = f"%{val}%"
+                        val_or.append(
+                            f"(COALESCE({alias}.release_date, '') LIKE :{p_name} "
+                            f"OR COALESCE({alias}.implement_date, '') LIKE :{p_name})"
+                        )
+                    elif key in {"region", "province", "city"}:
+                        params[p_name] = f"%{val}%"
+                        val_or.append(
+                            f"(COALESCE({alias}.document_name, '') ILIKE :{p_name} "
+                            f"OR COALESCE({alias}.content, '') ILIKE :{p_name})"
+                        )
+                if val_or:
+                    clauses.append(f"({' OR '.join(val_or)})")
+
+        normalized_prefixes = sorted(
+            {
+                normalize_standard_code(str(prefix))
+                for prefix in (region_prefixes or ())
+                if normalize_standard_code(str(prefix))
+            }
+        )
+        if normalized_prefixes:
+            prefix_or: list[str] = []
+            for idx, prefix in enumerate(normalized_prefixes):
+                p_name = f"pf_sp_prefix_{idx}"
+                params[p_name] = f"{prefix}%"
+                prefix_or.append(f"{norm_code_expr} LIKE :{p_name}")
+            clauses.append(f"({' OR '.join(prefix_or)})")
+
+        if not clauses:
+            return "", {}
+        return "\n  AND " + "\n  AND ".join(clauses), params
+
+    def build_uploaded_sql_predicates(
+        self,
+        metadata_filter: Optional[MetadataFilter] = None,
+        *,
+        doc_alias: str = "d",
+        chunk_alias: str = "c",
+    ) -> tuple[str, dict[str, Any]]:
+        """Build safe parameterized SQL WHERE fragments for ``document_chunks`` joined with ``documents``."""
+        if not _SQL_ALIAS_RE.fullmatch(doc_alias) or not _SQL_ALIAS_RE.fullmatch(chunk_alias):
+            raise ValueError("invalid SQL alias")
+        if metadata_filter is None:
+            return "", {}
+
+        clauses: list[str] = []
+        params: dict[str, Any] = {}
+
+        if metadata_filter.document_type:
+            raw_dt = str(metadata_filter.document_type).strip()
+            if raw_dt:
+                params["uf_doc_type"] = f"%{raw_dt}%"
+                clauses.append(
+                    f"('上传文档' ILIKE :uf_doc_type "
+                    f"OR COALESCE({doc_alias}.file_type, '') ILIKE :uf_doc_type "
+                    f"OR COALESCE({chunk_alias}.metadata->>'category', {doc_alias}.metadata->>'category', '') ILIKE :uf_doc_type "
+                    f"OR COALESCE({chunk_alias}.metadata->>'type', {doc_alias}.metadata->>'type', '') ILIKE :uf_doc_type "
+                    f"OR COALESCE({chunk_alias}.metadata->>'document_type', {doc_alias}.metadata->>'document_type', '') ILIKE :uf_doc_type)"
+                )
+
+        if metadata_filter.source:
+            raw_src = str(metadata_filter.source).strip()
+            if raw_src:
+                params["uf_source"] = f"%{raw_src}%"
+                clauses.append(
+                    f"(COALESCE({chunk_alias}.metadata->>'source', {doc_alias}.metadata->>'source', '') ILIKE :uf_source "
+                    f"OR COALESCE({chunk_alias}.metadata->>'release_unit', {doc_alias}.metadata->>'release_unit', '') ILIKE :uf_source "
+                    f"OR COALESCE({chunk_alias}.metadata->>'charge_unit', {doc_alias}.metadata->>'charge_unit', '') ILIKE :uf_source "
+                    f"OR COALESCE({chunk_alias}.metadata->>'draft_unit', {doc_alias}.metadata->>'draft_unit', '') ILIKE :uf_source)"
+                )
+
+        if metadata_filter.year is not None:
+            params["uf_year"] = f"%{int(metadata_filter.year)}%"
+            clauses.append(
+                f"(COALESCE({chunk_alias}.metadata->>'year', {doc_alias}.metadata->>'year', '') LIKE :uf_year "
+                f"OR COALESCE({chunk_alias}.metadata->>'release_date', {doc_alias}.metadata->>'release_date', '') LIKE :uf_year "
+                f"OR COALESCE({chunk_alias}.metadata->>'implement_date', {doc_alias}.metadata->>'implement_date', '') LIKE :uf_year "
+                f"OR COALESCE({chunk_alias}.metadata->>'publish_date', {doc_alias}.metadata->>'publish_date', '') LIKE :uf_year)"
+            )
+
+        if metadata_filter.region:
+            region_str = str(metadata_filter.region).strip()
+            if region_str:
+                region_or: list[str] = []
+                norm_code_expr = (
+                    f"REGEXP_REPLACE(LOWER(COALESCE({chunk_alias}.metadata->>'standard_code', "
+                    f"{doc_alias}.metadata->>'standard_code', '')), '[^a-z0-9]+', '', 'g')"
+                )
+                for idx, prefix in enumerate(sorted(extract_region_prefixes(region_str))):
+                    p_name = f"uf_reg_prefix_{idx}"
+                    params[p_name] = f"{normalize_standard_code(prefix)}%"
+                    region_or.append(f"{norm_code_expr} LIKE :{p_name}")
+                for idx, r_alias in enumerate(region_aliases(region_str)):
+                    a_name = f"uf_reg_alias_{idx}"
+                    params[a_name] = f"%{r_alias}%"
+                    region_or.append(
+                        f"(COALESCE({chunk_alias}.metadata->>'region', {doc_alias}.metadata->>'region', '') ILIKE :{a_name} "
+                        f"OR COALESCE({chunk_alias}.metadata->>'province', {doc_alias}.metadata->>'province', '') ILIKE :{a_name} "
+                        f"OR COALESCE({chunk_alias}.metadata->>'city', {doc_alias}.metadata->>'city', '') ILIKE :{a_name} "
+                        f"OR COALESCE({chunk_alias}.metadata->>'document_name', {doc_alias}.metadata->>'document_name', '') ILIKE :{a_name} "
+                        f"OR COALESCE({doc_alias}.title, '') ILIKE :{a_name} "
+                        f"OR COALESCE({doc_alias}.filename, '') ILIKE :{a_name} "
+                        f"OR COALESCE({chunk_alias}.content, '') ILIKE :{a_name} "
+                        f"OR COALESCE({doc_alias}.spatial_metadata::text, '') ILIKE :{a_name})"
+                    )
+                if region_or:
+                    clauses.append(f"({' OR '.join(region_or)})")
+
+        if metadata_filter.keywords:
+            for idx, kw in enumerate(metadata_filter.keywords):
+                kw_text = re.sub(r"\s+", "%", str(kw).strip())
+                if not kw_text:
+                    continue
+                k_name = f"uf_kw_{idx}"
+                params[k_name] = f"%{kw_text}%"
+                clauses.append(
+                    f"(COALESCE({doc_alias}.title, '') || ' ' "
+                    f"|| COALESCE({doc_alias}.filename, '') || ' ' "
+                    f"|| COALESCE({chunk_alias}.content, '') || ' ' "
+                    f"|| COALESCE({doc_alias}.metadata::text, '') || ' ' "
+                    f"|| COALESCE({chunk_alias}.metadata::text, '')) ILIKE :{k_name}"
+                )
+
+        for cf_idx, (key, expected) in enumerate(
+            sorted((metadata_filter.custom_filters or {}).items())
+        ):
+            if key not in ALLOWED_CUSTOM_FILTER_KEYS:
+                logger.warning("Ignoring unsafe custom metadata filter key: %s", key)
+                return " AND 1 = 0 ", {}
+            values = self._raw_expected_values(expected)
+            if not values:
+                continue
+            key_param = f"uf_cf_key_{cf_idx}"
+            params[key_param] = key
+            val_or: list[str] = []
+            for v_idx, val in enumerate(values):
+                val_param = f"uf_cf_val_{cf_idx}_{v_idx}"
+                params[val_param] = f"%{val}%"
+                extra_col = ""
+                if key == "file_type":
+                    extra_col = f" OR COALESCE({doc_alias}.file_type, '') ILIKE :{val_param}"
+                elif key == "document_name":
+                    extra_col = (
+                        f" OR COALESCE({doc_alias}.title, '') ILIKE :{val_param}"
+                        f" OR COALESCE({doc_alias}.filename, '') ILIKE :{val_param}"
+                    )
+                val_or.append(
+                    f"(COALESCE({chunk_alias}.metadata->>:{key_param}, "
+                    f"{doc_alias}.metadata->>:{key_param}, '') ILIKE :{val_param}{extra_col})"
+                )
+            if val_or:
+                clauses.append(f"({' OR '.join(val_or)})")
+
+        if not clauses:
+            return "", {}
+        return "\n  AND " + "\n  AND ".join(clauses), params
+
+    @staticmethod
+    def _raw_expected_values(value: Any) -> list[str]:
+        if value is None:
             return []
-        aliases = {
-            name,
-            name.removesuffix("省"),
-            name.removesuffix("市"),
-            name.removesuffix("特别行政区"),
-            name.removesuffix("壮族自治区"),
-            name.removesuffix("回族自治区"),
-            name.removesuffix("维吾尔自治区"),
-            name.removesuffix("自治区"),
-        }
-        return [self._normalize_text(alias) for alias in aliases if alias]
+        if isinstance(value, (list, tuple, set)):
+            return [str(item).strip() for item in value if item is not None and str(item).strip()]
+        text_val = str(value).strip()
+        return [text_val] if text_val else []

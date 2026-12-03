@@ -29,7 +29,7 @@ ALLOWED_GEOMETRY_TYPES = frozenset(
 )
 
 MAX_GEOJSON_PAYLOAD_BYTES = 262144  # 256 KB
-MAX_OVERLAY_GEOMETRY_BYTES = 16384  # 16 KB
+MAX_OVERLAY_GEOMETRY_BYTES = 262144  # 256 KB
 
 
 def _validate_coord(coord: Any) -> None:
@@ -373,7 +373,7 @@ class SpatialService:
                 END AS bbox,
                 CASE
                     WHEN result_geom IS NULL THEN NULL
-                    WHEN ST_NPoints(result_geom) > 100 THEN ST_AsGeoJSON(ST_SimplifyPreserveTopology(result_geom, 0.001))::json
+                    WHEN ST_NPoints(result_geom) > 500 THEN ST_AsGeoJSON(ST_SimplifyPreserveTopology(result_geom, 0.00001))::json
                     ELSE ST_AsGeoJSON(result_geom)::json
                 END AS geometry
             FROM result
@@ -412,7 +412,7 @@ class SpatialService:
             "left_area_m2": left_area_m2,
             "bbox": bbox,
             "point_count": n_points,
-            "is_simplified": n_points > 100,
+            "is_simplified": n_points > 500,
             "geometry_truncated": geometry_truncated,
             "geometry": geom,
         }
