@@ -7,6 +7,7 @@ import {
   COMPLIANCE_LAYER_STYLES,
 } from '../src/gis/complianceLayerPresets';
 import { mergeVectorStyle, defaultVectorStyle } from '../src/gis/styleContract';
+import { registerVectorDataset } from '../src/gis/fileReferenceStore';
 import {
   hasComplianceAnalysisSignal,
   projectComplianceReview,
@@ -345,5 +346,214 @@ describe('ComplianceResultPanel & GroupedLayerPanel rendering', () => {
       compliancePadding[1],
       basePadding[1] + COMPLIANCE_PANEL_WIDTH + COMPLIANCE_PANEL_GAP
     );
+  });
+
+  test('projects multi-constraint chained overlays without overwriting initial site area and infers non-Sichuan DB scopes', () => {
+    const turn: AgentTurnViewModel = {
+      sessionId: 'sess-multi',
+      turnId: 'turn-multi',
+      status: 'published',
+      items: [
+        {
+          kind: 'tool',
+          callId: 'b1',
+          toolName: 'create_buffer',
+          status: 'succeeded',
+          arguments: { distance_m: 30, source_evidence_id: 'ev-hw' },
+          output: { distance_m: 30, source_evidence_id: 'ev-hw' },
+        },
+        {
+          kind: 'tool',
+          callId: 'b2',
+          toolName: 'create_buffer',
+          status: 'succeeded',
+          arguments: { distance_m: 15, source_evidence_id: 'ev-rv' },
+          output: { distance_m: 15, source_evidence_id: 'ev-rv' },
+        },
+        {
+          kind: 'tool',
+          callId: 'o1',
+          toolName: 'spatial_overlay',
+          status: 'succeeded',
+          arguments: { operation: 'intersection' },
+          output: {
+            operation: 'intersection',
+            left_area_m2: 11972.41,
+            overlap_area_m2: 3002.70,
+            overlap_ratio_pct: 25.08,
+            net_usable_area_m2: 8969.71,
+            is_overlapping: true,
+          },
+        },
+        {
+          kind: 'tool',
+          callId: 'o2',
+          toolName: 'spatial_overlay',
+          status: 'succeeded',
+          arguments: { operation: 'difference' },
+          output: {
+            operation: 'difference',
+            left_area_m2: 11972.41,
+            net_usable_area_m2: 8969.71,
+          },
+        },
+        {
+          kind: 'tool',
+          callId: 'o3',
+          toolName: 'spatial_overlay',
+          status: 'succeeded',
+          arguments: { operation: 'intersection' },
+          output: {
+            operation: 'intersection',
+            left_area_m2: 8969.71,
+            overlap_area_m2: 1497.25,
+            overlap_ratio_pct: 16.69,
+            net_usable_area_m2: 7472.46,
+            is_overlapping: true,
+          },
+        },
+        {
+          kind: 'tool',
+          callId: 'o4',
+          toolName: 'spatial_overlay',
+          status: 'succeeded',
+          arguments: { operation: 'difference' },
+          output: {
+            operation: 'difference',
+            left_area_m2: 8969.71,
+            net_usable_area_m2: 7472.46,
+          },
+        },
+      ],
+    };
+
+    const citations: Citation[] = [
+      {
+        document_id: 'doc-gs',
+        title: 'DB62/T 446-2019 河湖及水利工程土地划界标准',
+        excerpt: '一级河道护堤地宽度为 20~30 m。',
+        confidence: 0.93,
+      },
+      {
+        document_id: 'doc-bj',
+        title: 'DB11/T 1483-2017 小型消防站建设规范',
+        excerpt: '辖区面积不宜超过 2 平方公里。',
+        confidence: 0.9,
+      },
+    ];
+
+    const model = projectComplianceReview({
+      turn,
+      citations,
+      userLayers: [],
+      activeRegionName: '兰州市',
+    });
+
+    assert.equal(model.verdict, 'CONFLICT');
+    assert.ok(model.metrics);
+    // Must keep initial site area (11972.41), NOT overwrite with 8969.71
+    assert.equal(model.metrics.siteAreaM2, 11972.41);
+    assert.equal(model.metrics.netUsableAreaM2, 7472.46);
+    assert.equal(model.metrics.overlapAreaM2, 4499.95);
+    assert.equal(model.metrics.overlapRatioPct, 37.59);
+    assert.deepEqual(model.metrics.bufferDistancesM, [30, 15]);
+    assert.equal(model.metrics.constraintBreakdowns?.length, 2);
+    assert.equal(model.rules[0].regionScope, '甘肃省 (DB62)');
+    assert.equal(model.rules[1].regionScope, '北京市 (DB11)');
+  });
+
+  test('deduplicates userLayers by layer_ref rather than label and falls back to args.layers', () => {
+    const turn: AgentTurnViewModel = {
+      sessionId: 'sess-reloaded',
+      turnId: 'turn-reloaded',
+      status: 'published',
+      items: [
+        {
+          kind: 'tool',
+          callId: 'c-render-history',
+          toolName: 'render_geojson_layer',
+          status: 'succeeded',
+          arguments: {
+            layers: [
+              {
+                name: '[管控带] 30m管控带',
+                style: { stroke: { color: '#eab308', width: 2 } },
+              },
+              {
+                name: '[压占冲突] 冲突区',
+              },
+            ],
+          },
+          // History receipt may omit output.layers
+          output: { layer_count: 2 },
+        },
+      ],
+    };
+
+    const duplicateNamedLayers = [
+      makeUserLayer('ul_site_a', '拟建地块'),
+      makeUserLayer('ul_site_b', '拟建地块'),
+    ];
+
+    const model = projectComplianceReview({
+      turn,
+      citations: [],
+      userLayers: duplicateNamedLayers,
+    });
+
+    // Both userLayers with distinct layer_ref and same name are preserved + 2 fallback layers from args.layers
+    assert.equal(model.layers.length, 4);
+    assert.deepEqual(
+      model.layers.map((l) => ({ layerRef: l.layerRef, label: l.label, accentHex: l.accentHex })),
+      [
+        { layerRef: 'ul_site_a', label: '拟建地块', accentHex: defaultVectorStyle().stroke.color },
+        { layerRef: 'ul_site_b', label: '拟建地块', accentHex: defaultVectorStyle().stroke.color },
+        { layerRef: undefined, label: '[管控带] 30m管控带', accentHex: '#eab308' },
+        {
+          layerRef: undefined,
+          label: '[压占冲突] 冲突区',
+          accentHex: COMPLIANCE_LAYER_STYLES.overlap_conflict.stroke.color,
+        },
+      ],
+    );
+  });
+});
+
+describe('registerVectorDataset GeoJSON validation', () => {
+  test('accepts valid GeoJSON and rejects malformed or empty GeoJSON', async () => {
+    const validFc = new File(
+      [
+        JSON.stringify({
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              geometry: { type: 'Point', coordinates: [104.06, 30.66] },
+              properties: { name: '测试点' },
+            },
+          ],
+        }),
+      ],
+      'valid_site.geojson',
+      { type: 'application/geo+json' },
+    );
+    const registered = await registerVectorDataset([validFc]);
+    assert.equal(registered.format, 'geojson');
+    assert.equal(registered.name, 'valid_site');
+
+    const malformed = new File(['{bad json'], 'broken.geojson');
+    await assert.rejects(() => registerVectorDataset([malformed]), /GeoJSON 格式无效/);
+
+    const emptyFc = new File(
+      [JSON.stringify({ type: 'FeatureCollection', features: [] })],
+      'empty.geojson',
+    );
+    await assert.rejects(() => registerVectorDataset([emptyFc]), /至少需要包含 1 个有效要素/);
+
+    const nullGeomFeature = new File(
+      [JSON.stringify({ type: 'Feature', geometry: null, properties: {} })],
+      'null_geom.json',
+    );
+    await assert.rejects(() => registerVectorDataset([nullGeomFeature]), /缺少有效几何对象/);
   });
 });

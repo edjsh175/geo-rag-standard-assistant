@@ -72,6 +72,94 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agent/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Sessions
+         * @description List sessions owned by the authenticated principal.
+         */
+        get: operations["list_sessions_api_agent_sessions_get"];
+        put?: never;
+        /**
+         * Create Session
+         * @description Create a new empty server-owned Agent session.
+         */
+        post: operations["create_session_api_agent_sessions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/sessions/{session_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Session Detail
+         * @description Retrieve full conversation history, messages, and turns for a session.
+         */
+        get: operations["get_session_detail_api_agent_sessions__session_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Session
+         * @description Delete a session and clear associated pending executions.
+         */
+        delete: operations["delete_session_api_agent_sessions__session_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/sessions/{session_id}/turns/{turn_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Turn Trace
+         * @description Retrieve structured execution trace, ordered events, model calls, and snapshot refs for a turn.
+         */
+        get: operations["get_turn_trace_api_agent_sessions__session_id__turns__turn_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/traces/{trace_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Trace By Id
+         * @description Retrieve turn execution trace by its unique trace_id.
+         */
+        get: operations["get_trace_by_id_api_agent_traces__trace_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/search/health": {
         parameters: {
             query?: never;
@@ -117,6 +205,23 @@ export interface paths {
         put?: never;
         /** Stream Search Documents */
         post: operations["stream_search_documents_api_search_query_stream_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/search/query/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel Agent Run */
+        post: operations["cancel_agent_run_api_search_query_cancel_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -396,6 +501,86 @@ export interface paths {
         get: operations["get_provinces_api_spatial_provinces_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/spatial/upload/init": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Init Chunked Upload
+         * @description Initialize a resumable chunked spatial upload session.
+         */
+        post: operations["init_chunked_upload_api_spatial_upload_init_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/spatial/upload/chunk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload Spatial Chunk
+         * @description Upload a single chunk for an active chunked upload session.
+         */
+        post: operations["upload_spatial_chunk_api_spatial_upload_chunk_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/spatial/upload/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Chunked Upload Status
+         * @description Check upload progress and list uploaded/missing chunks for resumption.
+         */
+        get: operations["get_chunked_upload_status_api_spatial_upload_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/spatial/upload/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Complete Chunked Upload
+         * @description Reassemble chunks, verify final file checksum, and return assembled spatial file.
+         */
+        post: operations["complete_chunked_upload_api_spatial_upload_complete_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -744,115 +929,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/agent/sessions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List Sessions
-         * @description List sessions owned by the authenticated principal.
-         */
-        get: operations["list_sessions_api_agent_sessions_get"];
-        put?: never;
-        /**
-         * Create Session
-         * @description Create a new empty server-owned Agent session.
-         */
-        post: operations["create_session_api_agent_sessions_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agent/sessions/{session_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Session Detail
-         * @description Retrieve full conversation history, messages, and turns for a session.
-         */
-        get: operations["get_session_detail_api_agent_sessions__session_id__get"];
-        put?: never;
-        post?: never;
-        /**
-         * Delete Session
-         * @description Delete a session and clear associated pending executions.
-         */
-        delete: operations["delete_session_api_agent_sessions__session_id__delete"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agent/sessions/{session_id}/turns/{turn_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Turn Trace
-         * @description Retrieve structured execution trace, ordered events, model calls, and snapshot refs for a turn.
-         */
-        get: operations["get_turn_trace_api_agent_sessions__session_id__turns__turn_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agent/traces/{trace_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Trace By Id
-         * @description Retrieve turn execution trace by its unique trace_id.
-         */
-        get: operations["get_trace_by_id_api_agent_traces__trace_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/search/query/cancel": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Cancel Agent Run */
-        post: operations["cancel_agent_run_api_search_query_cancel_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * AgentCancelRequest
+         * @description Request cancellation of one server-authoritative Agent turn.
+         */
+        AgentCancelRequest: {
+            /** Session Id */
+            session_id: string;
+            /** Turn Id */
+            turn_id: string;
+            /**
+             * Reason
+             * @default user_requested
+             */
+            reason?: string;
+        };
+        /** AgentCancelResponse */
+        AgentCancelResponse: {
+            /** Session Id */
+            session_id: string;
+            /** Turn Id */
+            turn_id: string;
+            /**
+             * Status
+             * @default cancel_requested
+             * @constant
+             */
+            status?: "cancel_requested";
+            /** Event Id */
+            event_id: string;
+        };
         /** AuthUserResponse */
         AuthUserResponse: {
             /** Username */
@@ -886,6 +996,7 @@ export interface components {
         Body_upload_document_api_documents_upload_post: {
             /**
              * File
+             * Format: binary
              * @description Document to upload.
              */
             file: string;
@@ -899,6 +1010,35 @@ export interface components {
              * @description JSON metadata.
              */
             metadata?: string | null;
+        };
+        /**
+         * BrowserToolReceipt
+         * @description Browser-authoritative result for one pending GIS tool call.
+         */
+        BrowserToolReceipt: {
+            /** Tool Call Id */
+            tool_call_id: string;
+            /** Tool Name */
+            tool_name: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "succeeded" | "failed";
+            /** Output */
+            output?: {
+                [key: string]: unknown;
+            } | null;
+            /** Error */
+            error?: string | null;
+            /** Effect */
+            effect?: {
+                [key: string]: unknown;
+            };
+            /** Map Context */
+            map_context: {
+                [key: string]: unknown;
+            };
         };
         /**
          * ChatHistoryMessage
@@ -917,6 +1057,22 @@ export interface components {
              */
             content: string;
         };
+        /** ChunkedUploadCompleteRequest */
+        ChunkedUploadCompleteRequest: {
+            /** Upload Id */
+            upload_id: string;
+        };
+        /** ChunkedUploadInitRequest */
+        ChunkedUploadInitRequest: {
+            /** Filename */
+            filename: string;
+            /** Total Size */
+            total_size: number;
+            /** Total Chunks */
+            total_chunks: number;
+            /** File Hash */
+            file_hash?: string | null;
+        };
         /** DatabaseStatus */
         DatabaseStatus: {
             /** Postgresql */
@@ -932,6 +1088,10 @@ export interface components {
             quota: components["schemas"]["DemoQuotaStatus"];
             /** Message */
             message: string;
+            /** Access Token */
+            access_token?: string | null;
+            /** Token */
+            token?: string | null;
         };
         /** DemoQuotaStatus */
         DemoQuotaStatus: {
@@ -1280,6 +1440,37 @@ export interface components {
              */
             similarity: number;
             /**
+             * Vector Similarity
+             * @description Raw cosine/vector similarity if vector branch.
+             */
+            vector_similarity?: number | null;
+            /**
+             * Keyword Score
+             * @description BM25 or keyword match score.
+             */
+            keyword_score?: number | null;
+            /**
+             * Rrf Score
+             * @description Fused Reciprocal Rank Fusion score.
+             */
+            rrf_score?: number | null;
+            /**
+             * Rerank Score
+             * @description Reranker output score (heuristic or cross-encoder).
+             */
+            rerank_score?: number | null;
+            /**
+             * Final Rank Score
+             * @description Canonical final ranking score used for ordering.
+             */
+            final_rank_score?: number | null;
+            /**
+             * Score Kind
+             * @description The primary semantic source of final_rank_score ('similarity', 'keyword', 'rrf', 'rerank', 'composite').
+             * @default similarity
+             */
+            score_kind?: string;
+            /**
              * Metadata
              * @description Metadata payload.
              */
@@ -1479,21 +1670,10 @@ export interface components {
             user: components["schemas"]["AuthUserResponse"];
             /** Message */
             message: string;
-        };
-        /** MapAction */
-        MapAction: {
-            /** Type */
-            type: string;
-            /** Target */
-            target: string;
-            /** Adcode */
-            adcode?: string | null;
-            /** Name */
-            name?: string | null;
-            /** Payload */
-            payload?: {
-                [key: string]: unknown;
-            } | null;
+            /** Access Token */
+            access_token?: string | null;
+            /** Token */
+            token?: string | null;
         };
         /**
          * MetadataFilter
@@ -1596,6 +1776,12 @@ export interface components {
              */
             reviewer_enabled?: boolean;
             /**
+             * Compliance Mode
+             * @description Enable strict standard-driven compliance mode (requires evidence grounding for buffer/setback operations).
+             * @default false
+             */
+            compliance_mode?: boolean;
+            /**
              * Thinking
              * @description User preference for Controller reasoning when the endpoint supports it.
              */
@@ -1693,7 +1879,9 @@ export interface components {
              */
             publication_state?: string | null;
             /** @description Structured map action for the frontend. */
-            map_action?: components["schemas"]["MapAction"] | null;
+            map_action?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Pending Tool Call Id
              * @description Tool call identifier when browser execution is required before Agent continuation.
@@ -1704,6 +1892,16 @@ export interface components {
              * @description Opaque token required to resume a pending browser GIS tool call.
              */
             continuation_token?: string | null;
+            /**
+             * Remaining Steps
+             * @description Authoritative remaining steps from backend ResourceFuse.
+             */
+            remaining_steps?: number | null;
+            /**
+             * Remaining Seconds
+             * @description Authoritative remaining seconds from backend ResourceFuse.
+             */
+            remaining_seconds?: number | null;
         };
         /**
          * SpatialFilter
@@ -1807,69 +2005,6 @@ export interface components {
             msg: string;
             /** Error Type */
             type: string;
-            /** Input */
-            input?: unknown;
-            /** Context */
-            ctx?: Record<string, unknown>;
-        };
-        /**
-         * BrowserToolReceipt
-         * @description Browser-authoritative result for one pending GIS tool call.
-         */
-        BrowserToolReceipt: {
-            /** Tool Call Id */
-            tool_call_id: string;
-            /** Tool Name */
-            tool_name: string;
-            /**
-             * Status
-             * @enum {string}
-             */
-            status: "succeeded" | "failed";
-            /** Output */
-            output?: {
-                [key: string]: unknown;
-            } | null;
-            /** Error */
-            error?: string | null;
-            /** Effect */
-            effect?: {
-                [key: string]: unknown;
-            };
-            /** Map Context */
-            map_context: {
-                [key: string]: unknown;
-            };
-        };
-        /**
-         * AgentCancelRequest
-         * @description Request cancellation of one server-authoritative Agent turn.
-         */
-        AgentCancelRequest: {
-            /** Session Id */
-            session_id: string;
-            /** Turn Id */
-            turn_id: string;
-            /**
-             * Reason
-             * @default user_requested
-             */
-            reason?: string;
-        };
-        /** AgentCancelResponse */
-        AgentCancelResponse: {
-            /** Session Id */
-            session_id: string;
-            /** Turn Id */
-            turn_id: string;
-            /**
-             * Status
-             * @default cancel_requested
-             * @constant
-             */
-            status?: "cancel_requested";
-            /** Event Id */
-            event_id: string;
         };
     };
     responses: never;
@@ -1975,6 +2110,197 @@ export interface operations {
             };
         };
     };
+    list_sessions_api_agent_sessions_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    }[];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_session_api_agent_sessions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    get_session_detail_api_agent_sessions__session_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_session_api_agent_sessions__session_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_turn_trace_api_agent_sessions__session_id__turns__turn_id__get: {
+        parameters: {
+            query?: {
+                /** @description Optional principal_id override; defaults to current admin */
+                principal_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_trace_by_id_api_agent_traces__trace_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trace_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     health_check_api_search_health_get: {
         parameters: {
             query?: never;
@@ -2048,6 +2374,39 @@ export interface operations {
                 };
                 content: {
                     "text/event-stream": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_agent_run_api_search_query_cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentCancelRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentCancelResponse"];
                 };
             };
             /** @description Validation Error */
@@ -2437,6 +2796,136 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    init_chunked_upload_api_spatial_upload_init_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChunkedUploadInitRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_spatial_chunk_api_spatial_upload_chunk_post: {
+        parameters: {
+            query: {
+                upload_id: string;
+                chunk_index: number;
+                chunk_hash?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_chunked_upload_status_api_spatial_upload_status_get: {
+        parameters: {
+            query: {
+                upload_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    complete_chunked_upload_api_spatial_upload_complete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChunkedUploadCompleteRequest"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -3138,218 +3627,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-        };
-    };
-    list_sessions_api_agent_sessions_get: {
-        parameters: {
-            query?: {
-                limit?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": Record<string, unknown>[];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    create_session_api_agent_sessions_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": Record<string, unknown>;
-                };
-            };
-        };
-    };
-    get_session_detail_api_agent_sessions__session_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                session_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": Record<string, unknown>;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    delete_session_api_agent_sessions__session_id__delete: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                session_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": Record<string, unknown>;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_turn_trace_api_agent_sessions__session_id__turns__turn_id__get: {
-        parameters: {
-            query?: {
-                /** @description Optional principal_id override; defaults to current admin */
-                principal_id?: string | null;
-            };
-            header?: never;
-            path: {
-                session_id: string;
-                turn_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": Record<string, unknown>;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_trace_by_id_api_agent_traces__trace_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                trace_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": Record<string, unknown>;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    cancel_agent_run_api_search_query_cancel_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["AgentCancelRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AgentCancelResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

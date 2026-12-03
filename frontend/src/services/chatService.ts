@@ -194,6 +194,7 @@ export const chatService = {
     followUpContext?: FollowUpContext,
     onAgentEvent?: (event: AgentEventMessage) => void,
     reviewerEnabled = false,
+    complianceMode = false,
   ): Promise<ChatResponse> {
     if (onAgentEvent) {
       return this.sendMessageStream(
@@ -205,6 +206,7 @@ export const chatService = {
         onAgentEvent,
         signal,
         reviewerEnabled,
+        complianceMode,
       );
     }
     try {
@@ -217,6 +219,7 @@ export const chatService = {
         history,
         follow_up_context: followUpContext,
         reviewer_enabled: reviewerEnabled,
+        compliance_mode: complianceMode,
       });
 
       const searchResponse = await this.runAgentRequest(searchRequest, signal);
@@ -308,6 +311,7 @@ export const chatService = {
     onAgentEvent?: (event: AgentEventMessage) => void,
     signal?: AbortSignal,
     reviewerEnabled = false,
+    complianceMode = false,
   ): Promise<ChatResponse> {
     let latestSessionId = conversationId;
     let pendingResponse: SearchResponse | null = null;
@@ -320,6 +324,7 @@ export const chatService = {
           use_rerank: true,
           use_generation: true,
           reviewer_enabled: reviewerEnabled,
+          compliance_mode: complianceMode,
           session_id: conversationId,
           history,
           follow_up_context: followUpContext,

@@ -57,10 +57,39 @@ export const createFrontendExecutor = ({
         switch (action.type) {
           case 'import_vector_dataset':
             return capabilities.importVectorDataset({ file_ref: String(payload.file_ref ?? ''), name: typeof payload.name === 'string' ? payload.name : undefined });
-          case 'render_geojson_layer':
+          case 'render_geojson_layer': {
+            if (Array.isArray(payload.layers) && payload.layers.length > 0) {
+              const specs = payload.layers as Array<Record<string, unknown>>;
+              for (const item of specs) {
+                if (!item || typeof item !== 'object' || Array.isArray(item)) {
+                  throw new GisExecutionError('INVALID_TOOL_CALL', 'layers 项无效');
+                }
+                if (!item.geojson) {
+                  throw new GisExecutionError('INVALID_TOOL_CALL', '缺少 geojson');
+                }
+                if (typeof item.geojson !== 'object' || Array.isArray(item.geojson)) {
+                  throw new GisExecutionError('INVALID_TOOL_CALL', 'geojson 类型无效');
+                }
+              }
+              const rendered = specs.map((item) =>
+                capabilities.renderGeojsonLayer({
+                  geojson: item.geojson as Record<string, unknown>,
+                  name: typeof item.name === 'string' ? item.name : undefined,
+                  style: item.style ? (item.style as never) : undefined,
+                }),
+              );
+              return {
+                layers: rendered,
+                layer_refs: rendered.map((l) => l.layer_ref),
+                layer_count: rendered.length,
+                layer_ref: rendered[rendered.length - 1]?.layer_ref,
+                name: rendered.map((l) => l.name).join('、'),
+              };
+            }
             if (!payload.geojson) throw new GisExecutionError('INVALID_TOOL_CALL', '缺少 geojson');
             if (typeof payload.geojson !== 'object') throw new GisExecutionError('INVALID_TOOL_CALL', 'geojson 类型无效');
             return capabilities.renderGeojsonLayer({ geojson: payload.geojson as any, name: typeof payload.name === 'string' ? payload.name : undefined, style: payload.style ? payload.style as never : undefined });
+          }
           case 'set_layer_visibility':
           {
             const layerRef = String(payload.layer_ref ?? '');

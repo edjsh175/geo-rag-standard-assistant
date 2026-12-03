@@ -41,14 +41,14 @@ const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
 
   if (dotAnimation) {
     return (
-      <div className={cn('flex items-center gap-4', className)}>
-        <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-full" style={{ background: 'rgba(240,112,64,0.06)', border: '0.5px solid rgba(240,112,64,0.15)' }}>
-          <div className="w-1.5 h-1.5 bg-primary rounded-full animate-pulse-soft" style={{ boxShadow: '0 0 8px rgba(240,112,64,0.5)' }} />
-          <div className="w-1.5 h-1.5 bg-primary rounded-full animate-pulse-soft [animation-delay:0.4s]" style={{ boxShadow: '0 0 8px rgba(240,112,64,0.5)' }} />
-          <div className="w-1.5 h-1.5 bg-primary rounded-full animate-pulse-soft [animation-delay:0.8s]" style={{ boxShadow: '0 0 8px rgba(240,112,64,0.5)' }} />
+      <div className={cn('flex items-center gap-3', className)}>
+        <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-container border border-outline">
+          <div className="w-1.5 h-1.5 bg-primary-container rounded-full animate-pulse-soft" />
+          <div className="w-1.5 h-1.5 bg-primary-container rounded-full animate-pulse-soft [animation-delay:0.4s]" />
+          <div className="w-1.5 h-1.5 bg-primary-container rounded-full animate-pulse-soft [animation-delay:0.8s]" />
         </div>
         {text && (
-          <span className={cn('text-[13.5px] font-medium tracking-wide uppercase italic', textClassName)} style={{ color: 'rgba(240,112,64,0.65)' }}>
+          <span className={cn('text-xs font-medium text-on-background/65', textClassName)}>
             {text}
           </span>
         )}

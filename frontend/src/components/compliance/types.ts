@@ -18,13 +18,23 @@ export interface ComplianceRuleEvidence {
   parameterValueM?: number;
 }
 
+export interface ComplianceConstraintBreakdown {
+  label: string;
+  bufferDistanceM?: number;
+  overlapAreaM2: number;
+  overlapRatioPct?: number;
+  sourceEvidenceId?: string;
+}
+
 export interface ComplianceSpatialMetrics {
   siteAreaM2: number;
   bufferDistanceM?: number;
+  bufferDistancesM?: number[];
   overlapAreaM2: number;
   overlapRatioPct: number;
   netUsableAreaM2: number;
   crsNote: string;
+  constraintBreakdowns?: ComplianceConstraintBreakdown[];
 }
 
 export interface ComplianceLayerBinding {

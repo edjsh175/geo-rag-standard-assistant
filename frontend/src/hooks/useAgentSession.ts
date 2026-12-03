@@ -98,6 +98,7 @@ interface UseAgentSessionProps {
   setActiveRegion: (region: { adcode: string; name: string } | null) => void;
   selectedDocument: Document | null;
   onDocumentsFound?: (docs: Document[]) => void;
+  complianceMode?: boolean;
 }
 
 export function useAgentSession({
@@ -107,6 +108,7 @@ export function useAgentSession({
   setActiveRegion,
   selectedDocument,
   onDocumentsFound,
+  complianceMode = false,
 }: UseAgentSessionProps) {
   const [chatInput, setChatInput] = useState('');
   const [messages, setMessages] = useState<ChatMessageType[]>([createWelcomeMessage()]);
@@ -331,6 +333,7 @@ export function useAgentSession({
           setActiveTurn(projector.snapshot());
         },
         reviewerEnabled,
+        complianceMode,
       );
 
       if (abortController.signal.aborted || abortControllerRef.current !== abortController) {
@@ -412,7 +415,7 @@ export function useAgentSession({
         setActiveTurn(null);
       }
     }
-  }, [activeRegion, messages, onDocumentsFound, reviewerEnabled, selectedDocument, setActiveRegion, updateQuota, user, refreshAgentSessions]);
+  }, [activeRegion, complianceMode, messages, onDocumentsFound, reviewerEnabled, selectedDocument, setActiveRegion, updateQuota, user, refreshAgentSessions]);
 
   const handleVectorFilesSelected = useCallback(async (files: File[]) => {
     const registered = await registerVectorDataset(files);

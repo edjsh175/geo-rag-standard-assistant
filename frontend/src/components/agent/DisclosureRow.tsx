@@ -42,7 +42,7 @@ export const DisclosureRow: React.FC<DisclosureRowProps> = ({
   };
 
   return (
-    <div className="w-full rounded-lg border border-outline/50 bg-surface-container/30 text-xs transition-all overflow-hidden">
+    <div className="w-full rounded-lg border border-outline/60 bg-surface-container/30 text-xs transition-colors overflow-hidden">
       <button
         type="button"
         disabled={!hasContent}
@@ -57,11 +57,11 @@ export const DisclosureRow: React.FC<DisclosureRowProps> = ({
         {hasContent && (
           <span
             className={cn(
-              "transition-transform duration-150 motion-reduce:transition-none text-on-background/40",
+              "transition-transform duration-150 motion-reduce:transition-none text-on-background/45",
               isExpanded && "rotate-90"
             )}
           >
-            <ChevronRight className="w-3.5 h-3.5" />
+            <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.5} />
           </span>
         )}
 
@@ -70,7 +70,7 @@ export const DisclosureRow: React.FC<DisclosureRowProps> = ({
         <span className="font-medium text-on-background/90 shrink-0">{title}</span>
 
         {summary && (
-          <span className="truncate text-on-background/50 font-normal ml-1 flex-1">
+          <span className="truncate text-on-background/55 font-normal ml-1 flex-1">
             {summary}
           </span>
         )}
@@ -80,7 +80,7 @@ export const DisclosureRow: React.FC<DisclosureRowProps> = ({
         {!badge && status && (
           <span
             className={cn(
-              "ml-auto px-1.5 py-0.5 rounded text-[10px] font-mono border uppercase tracking-wider shrink-0",
+              "ml-auto px-1.5 py-0.5 rounded text-[10px] font-mono border shrink-0",
               getStatusColor()
             )}
           >

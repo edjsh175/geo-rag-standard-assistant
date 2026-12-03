@@ -18,7 +18,7 @@
 .answer-markdown.prose h4 {
   margin: 1.35em 0 0.55em;
   color: var(--color-on-background);
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1.35;
 }
 
@@ -34,7 +34,7 @@
 
 .answer-markdown.prose strong {
   color: var(--color-on-background);
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .answer-markdown.prose ul,
@@ -53,7 +53,7 @@
 
 .answer-markdown.prose li::marker {
   color: var(--color-primary-container);
-  font-weight: 650;
+  font-weight: 500;
 }
 
 .answer-markdown__list-disclosure {
