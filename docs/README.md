@@ -1,6 +1,6 @@
 # 文档中心索引与存放规范（`docs/`）
 
-本目录统一承载《结合知识检索与 WebGIS 的建设项目选址合规审查系统设计与实现》的全部工程、产品、架构、运维与语料审计文档。
+本目录统一承载《标准驱动的 WebGIS 智能空间合规审查方法与系统实现》（建设项目选址辅助预审）的全部工程、产品、架构、运维、语料审计与开题论文支撑文档。
 
 ---
 
@@ -23,9 +23,11 @@ docs/
 │  ├─ DEPLOY.md                              # 单机/非 Docker 环境部署指南
 │  ├─ AUTH_BOOT_DEPLOY.md                    # 认证门禁与启动页部署说明
 │  └─ RELEASE_WORKFLOW.md                    # 前后端发布流水线与核验流程
-├─ thesis/                                   # 毕业论文大纲、实验实测报告与答辩就绪材料
+├─ thesis/                                   # 毕业论文核心口径、开题材料、写作大纲、实验实测报告
+│  ├─ THESIS-BRIEF.md                        # 项目与毕业论文核心口径总览（单一真相源）
+│  ├─ PROPOSAL-MATERIALS.md                  # 本科毕业设计开题报告全套支撑材料（10 模块 + 25 篇核验文献 + 问答）
 │  ├─ THESIS-OUTLINE-AND-READINESS.md        # 六章论文目录映射与答辩高频问题应答
-│  └─ EXPERIMENTS-REPORT.md                  # 三组实时数据库量化实验实测报告
+│  └─ EXPERIMENTS-REPORT.md                  # 实时数据库与真实大模型量化实验实测报告
 ├─ screenshots/                              # 演示与文档引用截图（与 README 联动）
 └─ archive/                                  # 只读历史归档（不再新增活跃设计）
    ├─ superpowers/                           # 历史 specs / plans / baselines
@@ -58,22 +60,24 @@ docs/
 ## 三、核心文档快速导航
 
 ### 产品与语料（`docs/prd/`）
-- [PRD-v1-site-selection-compliance.md](./prd/PRD-v1-site-selection-compliance.md) — 建设项目选址合规审查系统 v1.0 锚点 PRD
-- [STANDARDS-CORPUS-AUDIT.md](./prd/STANDARDS-CORPUS-AUDIT.md) — 324 份标准语料 GIS 可执行性全面审计与补齐方案
+- [PRD-v1-site-selection-compliance.md](./prd/PRD-v1-site-selection-compliance.md) — `[Delivered]` 建设项目选址合规审查系统 v1.0 锚点 PRD
+- [STANDARDS-CORPUS-AUDIT.md](./prd/STANDARDS-CORPUS-AUDIT.md) — `[Active / Snapshot]` 324 份标准语料 GIS 可执行性审计与公开法规补库说明
 
 ### 架构与实施（`docs/architecture/`）
-- [SYSTEM-ARCHITECTURE-AND-DOMAINS.md](./architecture/SYSTEM-ARCHITECTURE-AND-DOMAINS.md) — 总体架构、4 大能力域映射与代码边界
-- [FRONTEND-COMPLIANCE-WORKBENCH-DESIGN.md](./architecture/FRONTEND-COMPLIANCE-WORKBENCH-DESIGN.md) — 前端 2D 选址合规分析工作台设计方案
-- [MVP-1.0-IMPLEMENTATION-PLAN.md](./architecture/MVP-1.0-IMPLEMENTATION-PLAN.md) — 基础场景 1.0（单约束安全退距 + 压占核查）最小代码改动清单
-- [RAG_SEARCH_FILTERS_RERANK.md](./architecture/RAG_SEARCH_FILTERS_RERANK.md) — 检索过滤、空间范围与重排规范
-- [AI_ENGINEERING_STANDARDS.md](./architecture/AI_ENGINEERING_STANDARDS.md) — AI 辅助软件工程统一执行规范
+- [SYSTEM-ARCHITECTURE-AND-DOMAINS.md](./architecture/SYSTEM-ARCHITECTURE-AND-DOMAINS.md) — `[Active]` 总体架构、4 大能力域映射与闭环状态
+- [FRONTEND-COMPLIANCE-WORKBENCH-DESIGN.md](./architecture/FRONTEND-COMPLIANCE-WORKBENCH-DESIGN.md) — `[Delivered]` 前端 2D 选址合规分析工作台设计方案
+- [MVP-1.0-IMPLEMENTATION-PLAN.md](./architecture/MVP-1.0-IMPLEMENTATION-PLAN.md) — `[Completed Snapshot]` 基础场景 1.0 历史实施蓝图参考
+- [RAG_SEARCH_FILTERS_RERANK.md](./architecture/RAG_SEARCH_FILTERS_RERANK.md) — `[Active]` 检索过滤、空间范围与重排规范
+- [AI_ENGINEERING_STANDARDS.md](./architecture/AI_ENGINEERING_STANDARDS.md) — `[Active]` AI 辅助软件工程统一执行规范
 
 ### 运维与交付（`docs/ops/` & `docs/`）
-- [DEPLOY.md](./ops/DEPLOY.md) — 部署环境与数据库依赖说明
-- [AUTH_BOOT_DEPLOY.md](./ops/AUTH_BOOT_DEPLOY.md) — 认证与启动加载页配置说明
-- [RELEASE_WORKFLOW.md](./ops/RELEASE_WORKFLOW.md) — 发布操作与验证清单
-- [HANDOVER-foundation-cleanup.md](./HANDOVER-foundation-cleanup.md) — 本次地基夯实与全面梳理总交接报告
+- [DEPLOY.md](./ops/DEPLOY.md) — `[Active]` 部署环境与数据库依赖说明
+- [AUTH_BOOT_DEPLOY.md](./ops/AUTH_BOOT_DEPLOY.md) — `[Active]` 认证与启动加载页配置说明
+- [RELEASE_WORKFLOW.md](./ops/RELEASE_WORKFLOW.md) — `[Active]` 发布操作与验证清单
+- [HANDOVER-foundation-cleanup.md](./HANDOVER-foundation-cleanup.md) — `[Completed Snapshot]` 早期地基夯实与全面梳理交接快照
 
 ### 论文与实验（`docs/thesis/`）
-- [THESIS-OUTLINE-AND-READINESS.md](./thesis/THESIS-OUTLINE-AND-READINESS.md) — 六章毕业论文目录映射与答辩就绪材料
-- [EXPERIMENTS-REPORT.md](./thesis/EXPERIMENTS-REPORT.md) — 三组实时量化实验实测报告（空间适用性消融 / 合规管线 / 测地与投影精度）
+- [THESIS-BRIEF.md](./thesis/THESIS-BRIEF.md) — `[Single Source of Truth]` 项目与毕业论文《标准驱动的 WebGIS 智能空间合规审查方法与系统实现》核心口径总览
+- [PROPOSAL-MATERIALS.md](./thesis/PROPOSAL-MATERIALS.md) — `[Active]` 本科毕业设计开题报告全套支撑材料（含 25 条核验参考文献）
+- [THESIS-OUTLINE-AND-READINESS.md](./thesis/THESIS-OUTLINE-AND-READINESS.md) — `[Active]` 六章毕业论文目录映射与答辩就绪材料
+- [EXPERIMENTS-REPORT.md](./thesis/EXPERIMENTS-REPORT.md) — `[Active]` 实时数据库与真实大模型量化实验实测报告（54 条多省检索消融 / 四层守卫与真实 DeepSeek 消融 / 5 分带测地精度）

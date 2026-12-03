@@ -4,6 +4,8 @@
 - **对应 PRD**：[PRD-v1-site-selection-compliance.md](../prd/PRD-v1-site-selection-compliance.md)（阶段 3）
 - **前提依赖**：已完成[标准语料审计](../prd/STANDARDS-CORPUS-AUDIT.md)中选定的公开发布法规/标准入库，以及 1 个示范区县的公开 OSM 底图 + 仿真 `site.geojson` 准备。
 
+> **文档状态：已完成交付（历史实施蓝图归档参考）**。本清单规划的阶段 3 能力已全部实现，并在后续迭代中进一步升级了服务端 `geometry_ref` 句柄池、`compliance_mode` 强制溯源与四层防幻觉守卫，最新系统架构见 [SYSTEM-ARCHITECTURE-AND-DOMAINS.md](./SYSTEM-ARCHITECTURE-AND-DOMAINS.md) 与 [THESIS-BRIEF.md](../thesis/THESIS-BRIEF.md)。
+
 ---
 
 ## 一、端到端最小数据流与调用契约
@@ -124,8 +126,8 @@
 | **5. 端到端验收用例** | `scripts/` 或 `evals/` 新增至少 1 条 MVP 1.0 E2E 用例 | 完整跑通：选区 → 上传/导入地块 → 查规范得退距 + `source_evidence_id` → GeoSQL 查底图 → Buffer → Overlay → 黄/红/绿三层渲染 → 结果面板双证据呈现 |
 
 ### Definition of Done（阶段 3 完成判据）
-- [ ] 全流程零硬编码距离参数：`create_buffer` 参数溯源绑定有效 `source_evidence_id`；
-- [ ] PostGIS `overlay` 返回完整面积与占比指标并进入 Frozen Evidence；
-- [ ] 2D OpenLayers 正确渲染黄/红/绿三层并可在分组图层面板独立控制；
-- [ ] 右侧合规结果面板完整呈现判定结论、法规依据与面积指标；
-- [ ] 后端 `pytest`、前端 `lint`/`test:unit`/`build` 与至少 1 条端到端验收用例全绿。
+- [x] 全流程零硬编码距离参数：`create_buffer` 参数溯源绑定有效 `source_evidence_id`；
+- [x] PostGIS `overlay` 返回完整面积与占比指标并进入 Frozen Evidence；
+- [x] 2D OpenLayers 正确渲染黄/红/绿三层并可在分组图层面板独立控制；
+- [x] 右侧合规结果面板完整呈现判定结论、法规依据与面积指标；
+- [x] 后端 `pytest`、前端 `lint`/`test:unit`/`build` 与至少 1 条端到端验收用例全绿。

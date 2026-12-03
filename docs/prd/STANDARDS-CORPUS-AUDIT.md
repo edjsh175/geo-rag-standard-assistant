@@ -1,8 +1,10 @@
 # 现有标准文档语料 GIS 可执行性全面审计报告（`STANDARDS-CORPUS-AUDIT`）
 
 - **审计对象**：`data/processed/md_extracted_safe/`（324 份 Markdown）、`data/processed/md_extracted/`、`data/raw/`、`data/external/`
-- **对应论文题目**：《结合知识检索与 WebGIS 的建设项目选址合规审查系统设计与实现》
+- **对应论文题目**：《标准驱动的 WebGIS 智能空间合规审查方法与系统实现》（应用边界：建设项目选址辅助预审）
 - **审计方法**：全量只读脚本扫描（324 份 100% 扫描） + 重点标准文件人工逐行原文核验（剔除设备尺寸、焊缝、配电室通道、网箱间距等非空间选址误报）
+
+> **当前落地进展**：本报告保留初始 324 份本地语料审计快照不变；后续已按第 5/6 节方案完成《公路安全保护条例》（`GWY-593`）、《铁路安全管理条例》（`GWY-639`）与《成都市河道管理条例实施办法》（`DB5101-RIVER-2016`）公开法规入库，以及成都市双流区（`adcode=510116`）公开 OSM 路网水系与 3 组脱敏仿真拟建地块的实库落地（最新实测见 [EXPERIMENTS-REPORT.md](../thesis/EXPERIMENTS-REPORT.md) 与 [THESIS-BRIEF.md](../thesis/THESIS-BRIEF.md)）。
 
 ---
 

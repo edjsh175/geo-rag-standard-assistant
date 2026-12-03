@@ -50,19 +50,23 @@ GeoRAG Standard Assistant 最初是一个面向规划标准、测绘规范和地
 
 | 能力 | 成熟度状态 | 规范与实现说明 |
 | --- | --- | --- |
-| Agent Runtime | `CODE_CLOSED / DETERMINISTIC_TESTED` | Session / Turn / Trace、多步规划、Durable Event Append、OCC锁与服务端断开协同取消已闭环 |
-| LangGraph 编排骨架 | `CODE_CLOSED / DETERMINISTIC_TESTED` | StateGraph 编排骨架、Turn 生命周期管理、单一权威数据源 Store 与跨会话上下文加载 |
-| RAG / Evidence | `CODE_CLOSED / DETERMINISTIC_TESTED` | Hybrid Retrieval、Evidence Ledger、Working / Frozen Evidence、CitationPer-Unit精确绑定已闭环 |
-| Structured Output | `CODE_CLOSED / DETERMINISTIC_TESTED` | Controller provider-native Schema、Parser校验、单次协议修复、fail-close |
-| Grounding Reviewer | `CODE_CLOSED / DETERMINISTIC_TESTED` | 可选开启，按 Answer Unit 严格绑定证据支持度审查，支持两阶段有限修复 |
+| Agent Runtime | `CODE_CLOSED / DETERMINISTIC_TESTED` | Session / Turn / Trace、原生异步规划循环（`loop.py:run_agent_loop` + `runtime.py`，`max_steps=24`）、只读服务端工具并发批处理（`execute_tools_parallel` + `batch_id`）、KV 前缀缓存增量 `messages[]`（`prefix_state` + `[Turn State Update]`）、内联大几何剥离与协同取消已闭环 |
+| Tool Schemas | `CODE_CLOSED / DETERMINISTIC_TESTED` | `tool_schemas.py` 原生 OpenAI Tool Schema 投影，**零 `langchain_core` 依赖**（`graph/` 与 `langchain_tooling.py` 仅作历史测试兼容保留） |
+| RAG / Evidence | `CODE_CLOSED / DETERMINISTIC_TESTED` | Hybrid Retrieval（`PostgresRetrievalAdapter` `RAG_MAX_CHUNKS_PER_DOC=2` 显式标准号放宽、`threshold=0.35`，协同检索 `policy_chunks` 与作用域受限 `document_chunks`）、`EvidenceLedger`（含参数接地守卫拦截拒绝持久化）、Working / Frozen Evidence 与 CitationPer-Unit 绑定 |
+| Structured Output | `CODE_CLOSED / DETERMINISTIC_TESTED` | Controller 原生 `tool_calls` 协议、Parser 校验、单次协议修复、fail-close |
+| Grounding Reviewer | `CODE_CLOSED / DETERMINISTIC_TESTED` | 可选开启，按 Answer Unit 严格绑定证据支持度审查，支持结构化协议纠错重试及 `EXECUTION_RECEIPT` 降级至 `answer_repair` |
 | Publication Boundary | `CODE_CLOSED / DETERMINISTIC_TESTED` | Candidate 与最终 Published Answer 显式隔离，非知识/失败分支直接受控收敛 |
-| Browser GIS Runtime | `CODE_CLOSED / DETERMINISTIC_TESTED` | Browser Bridge、Frontend Executor、Tool Receipt 校验与原子单次消费（2D 具备完整幂等） |
-| 稳定 GIS 引用 | `CODE_CLOSED / DETERMINISTIC_TESTED` | `file_ref` / `layer_ref` / `feature_ref` 租户会话稳定映射与校验 |
+| Browser GIS Runtime | `CODE_CLOSED / DETERMINISTIC_TESTED` | Browser Bridge、Frontend Executor、Tool Receipt 校验与原子单次消费（2D OpenLayers 具备完整幂等，3D Cesium 已冻结为纯基础预览） |
+| 四层稳定 GIS 引用 | `CODE_CLOSED / DETERMINISTIC_TESTED` | `file_ref` / `layer_ref` / `feature_ref` / `geometry_ref` 租户会话稳定映射与校验（`GeometryRefStore` 经 `PendingBrowserExecution.geometry_state` 跨浏览器暂停/恢复持久化） |
 | MapContext | `CODE_CLOSED / DETERMINISTIC_TESTED` | 视口、完整递归图层树、用户图层状态、可用工具能力事实收集与 Admission 守卫 |
-| GIS 操作工具 | `CODE_CLOSED / DETERMINISTIC_TESTED` | 导入、渲染、显隐、样式、定位、要素读取等 8 项核心浏览器操作已接入主路径 |
-| PostGIS Agent Tools | `CODE_CLOSED / DETERMINISTIC_TESTED` | 空间关系拓扑（Intersects/Within等）、空间叠加（Overlay）与测地缓冲区（Buffer），已消除伪数据 Fail-close |
-| GeoSQL 空间查询 | `CODE_CLOSED / DETERMINISTIC_TESTED` | Catalog 白名单、参数化执行与严格 AST 校验，杜绝注入并保证查询结果实体化进入 Evidence |
+| GIS 操作工具 | `CODE_CLOSED / DETERMINISTIC_TESTED` | 导入、渲染（`render_geojson_layer(layers=[...])` 单次最多 10 层批量渲染）、显隐、样式、定位、要素读取与 6 位区县 `adcode` `select_region` 已接入主路径 |
+| PostGIS Agent Tools | `CODE_CLOSED / DETERMINISTIC_TESTED` | 空间关系拓扑（Intersects/Within 等）、空间叠加（Overlay，`ST_NPoints > 500` 时 `0.00001°` 简化及 `256 KB` 上限）与测地缓冲区（Buffer）；面状禁建区（如 `ecological_redline`）直连 `spatial_overlay` |
+| GeoSQL 空间查询 | `CODE_CLOSED / DETERMINISTIC_TESTED` | Catalog 白名单（含 `spatial_regions` 与 `spatial_control_features`）、**Pydantic 结构化 `GeoQueryPlan` Schema 校验**与参数化 SQL 编译、只读事务与超时保护；多类别集合不混铸集合 `geometry_ref` |
+| Standard Applicability | `CODE_CLOSED / LIVE_DB_VERIFIED` | 省–市–区三级 `ST_Covers` 检索前置空间过滤，54 条多省查询实测 Hit@1 `96.3%`、Hit@5 `100.0%`、MRR `0.9815`、Precision@5 `47.78%`、NDCG@5 `0.9708`、跨区误召回 `0.0%`（`281` 条审计记录中 `49` 项 `unresolved` Fail-Closed） |
+| Compliance Guard & 2D Workbench | `CODE_CLOSED / LIVE_LLM_VERIFIED` | `compliance_mode` 强制证据绑定、权威元数据优先的主体-子句防幻觉守卫、`GeometryRefStore` 与 2D 三区合规工作台（OpenLayers 多源底图自动回退 + 右侧 `Chat` + 左侧滑出 `ComplianceResultPanel` + 左下角 `GroupedLayerPanel`） |
+| Read-only MCP Server | `CODE_CLOSED / DETERMINISTIC_TESTED` | `Backend/app/mcp/compliance_mcp_server.py`（`geoai-compliance-mcp`）暴露 5 个只读合规工具及 `scripts/start_demo_stack.ps1` 一键启动脚本 |
 | 36-task GeoAI Evaluation | `HARNESS_VERIFIED` | 36 条固定任务基线、依赖注入、断言引擎与 Playwright 自动化 Harness 已完全具备 |
+| Thesis Experiments & Tests | `LIVE_VERIFIED` | 54 查询空间适用性消融、四层守卫确定性校验、10 任务真实 DeepSeek 消融（判定 `90.0%`、参数 `87.5%`、**`0.0%` 幻觉率**）、双场景实时 E2E（`74.82s` / `63.9s` `published`）、5 分带 `0.4599%` 最大相对误差；后端 `720 passed`、前端 `16` Vitest（`92` 用例）+ `4` `tsx` + lint（445 文件）+ build 全绿 |
 
 ---
 
@@ -231,21 +235,24 @@ WebGIS 中真正的图层对象、要素和视口存在于浏览器，因此项�
 
 地图对象仍由 OpenLayers 管理，Agent 只消费稳定、结构化、可序列化的状态。
 
-### 三层稳定引用
+### 四层稳定引用
 
-多步 GIS Agent 最容易出现的问题，是模型第一次操作得到一个对象，下一步却失去这个对象的稳定身份。
+多步 GIS Agent 最容易出现的问题，是模型第一次操作得到一个对象，下一步却失去这个对象的稳定身份或把海量坐标塞入上下文。
 
-项目为此定义三类引用：
+项目为此定义四类引用：
 
 ```text
 file_ref
   └─ 浏览器本地文件或文件组
 
 layer_ref
-  └─ 导入后的用户矢量图层
+  └─ 导入或渲染后的用户矢量图层
 
 feature_ref
   └─ 图层中的稳定要素身份
+
+geometry_ref
+  └─ 服务端 GeometryRefStore 句柄（跨浏览器暂停/恢复持久化在 PendingBrowserExecution.geometry_state，并剥离内联大几何）
 ```
 
 因此 Agent 可以连续执行：
@@ -299,8 +306,8 @@ Controller continues planning
 | Tool | 作用 |
 | --- | --- |
 | `import_vector_dataset` | 导入 GeoJSON / SHP 等本地矢量数据 |
-| `render_geojson_layer` | 渲染分析/计算生成的 GeoJSON 为用户图层，分配稳定 `layer_ref` 并可选配置样式 |
-| `select_region` | 切换并高亮行政区划，设置当前检索区域权威上下文并回执 `active_region` |
+| `render_geojson_layer` | 渲染分析/计算生成的 GeoJSON 为用户图层（支持 `layers=[...]` 单次最多 10 层批量渲染并兼容单图层调用），分配稳定 `layer_ref` 并可选配置样式 |
+| `select_region` | 切换并高亮行政区划（支持省份及后端解析的 6 位市/区县 `adcode`），设置当前检索区域权威上下文并回执 `active_region` |
 | `set_layer_visibility` | 修改用户图层显隐 |
 | `set_vector_style` | 修改边线、填充、点样式等 |
 | `fit_vector_layer` | 缩放至目标图层范围 |
@@ -308,9 +315,9 @@ Controller continues planning
 | `inspect_layer_features` | 分页读取要素 `feature_ref` 与属性 |
 | `get_feature_geometry` | 获取指定 `feature_ref` 的精确 EPSG:4326 GeoJSON |
 
-Browser Tool 的副作用执行幂等与冲突校验当前按内核分层实现：
-- **2D OpenLayers**：完整支持通过 `runId + toolCallId + signature` 做幂等缓存与重放校验，避免网络重试导致同一个地图动作重复执行；
-- **3D Cesium**：基础执行通道已通，多轮执行上下文与身份幂等对齐正在推进中（parity pending）。
+Browser Tool 的副作用执行与 2D/3D 边界按内核分层收敛：
+- **2D OpenLayers（选址合规主工作台）**：完整支持通过 `runId + toolCallId + signature` 做幂等缓存与重放校验，并具备矢量（`tianditu -> carto -> osm`）与卫星（`tianditu -> esri`）多源底图自动回退能力（回退或连续失败时自动隐藏 `tdtCvaLayer` 中文注记）；
+- **3D Cesium（冻结预览）**：`CesiumGlobe.tsx` 与 `cesiumRuntime.ts` 对选址合规审查显式冻结，仅保留 `locate_map`、`select_region`、`set_layer_visibility` 基础预览，不包含倾斜摄影或三维合规叠加渲染。
 
 ### PostGIS Agent Tools
 
@@ -349,9 +356,9 @@ PostGIS Result 会作为 Observation 进入 Evidence Ledger，随后可以被冻
 
 为兼顾大模型自然语言意图理解与数据库物理安全性，项目实现了受控的结构化空间查询工具 `query_geospatial_data`：
 
-- **白名单 Catalog 约束**：仅允许访问受审定的空间表（如 `spatial_regions`）与白名单几何/属性字段；
-- **确定性 PostGIS 模板**：针对 `intersects` / `contains` / `within` / `buffer` 等空间操作仅使用参数化模板编译执行，禁止拼接裸 SQL；
-- **AST 与权限守卫**：解析并强校验查询过滤条件（比较运算、布尔逻辑与有界 LIMIT），消除注入风险；
+- **白名单 Catalog 约束**：仅允许访问受审定的空间表（`spatial_regions` 与 `spatial_control_features`）与白名单几何/属性字段；
+- **确定性 PostGIS 模板**：针对 `intersects` / `within` / `distance` / `nearest` 等空间操作仅使用参数化模板编译执行，禁止拼接裸 SQL；
+- **Pydantic 结构化 `GeoQueryPlan` Schema 校验与权限守卫**：通过 `contracts.py`、`validator.py` 与 `compiler.py` 对 `GeoQueryPlan`（表/列/操作符白名单与有界 `LIMIT`）执行强 Schema 校验并以只读事务加超时保护编译执行，消除注入风险；同时多类别集合不混铸跨类别集合 `geometry_ref`；
 - **Evidence 挂载**：查询返回的要素与统计指标直接转化为结构化 Observation 挂载到 Evidence Ledger，供后续决策与地图渲染工具闭环消费。
 
 ---
@@ -360,14 +367,14 @@ PostGIS Result 会作为 Observation 进入 Evidence Ledger，随后可以被冻
 
 ### Retrieval
 
-项目保留并整合原有检索能力：
+项目保留并整合原有检索能力（`PostgresRetrievalAdapter` 默认启用 `RAG_MAX_CHUNKS_PER_DOC=2`，在显式 `standard_code` 查询时自动放宽至 `top_k`，相似度阈值 `threshold=0.35`）：
 
-- PostgreSQL + pgvector 向量检索；
+- PostgreSQL + pgvector 向量检索（协同检索 `policy_chunks` 与作用域受限的上传文档 `document_chunks`）；
 - Keyword Search；
 - Hybrid Retrieval；
 - 可选 Rerank；
 - Metadata Filter；
-- Spatial Filter；
+- Spatial Filter（`StandardApplicability` 三级 `ST_Covers` 空间适用性过滤，`unresolved` 严格 Fail-Closed）；
 - Follow-up Evidence Reuse；
 - 检索通道诊断；
 - “没有证据”和“检索服务不可用”状态区分。
@@ -381,7 +388,7 @@ PostGIS Result 会作为 Observation 进入 Evidence Ledger，随后可以被冻
 - 代码块；
 - DOCX 正文与表格；
 - Excel Sheet 结构；
-- 文档上传、索引与状态生命周期。
+- 文档上传、索引与状态生命周期（`DOCUMENT_UPLOAD_ENABLED` 默认 `False`；开启后若 Celery/Redis 不可用，`CeleryDocumentIndexDispatcher` 自动回退进程内 `asyncio.create_task` / 守护线程，配合 `asyncio.to_thread` 执行 MinIO 读取与解析及 `\x00` 字符清洗）。
 
 这些结构最终进入统一 RetrievalPort，而不是让 Controller 直接依赖某一个具体向量库实现。
 
@@ -402,14 +409,14 @@ PostGIS Result 会作为 Observation 进入 Evidence Ledger，随后可以被冻
                                ▼
 ┌──────────────────────────────────────────────────────────────┐
 │                        Agent Runtime                         │
-│  Session · Turn · Trace · Deadline · Tool Lifecycle         │
-│  Evidence · Continuation · Publication Contract             │
+│  Native Loop (loop.py) · Turn · Trace · max_steps=24         │
+│  Evidence · Continuation (geometry_state) · Publication      │
 └──────────────┬────────────────────────────────┬──────────────┘
                │                                │
                ▼                                ▼
 ┌──────────────────────────────┐   ┌───────────────────────────┐
 │       Main Controller        │   │       Evidence Ledger      │
-│ semantic planning / tools    │   │ Working → Frozen Evidence  │
+│ tool_schemas / parallel / KV │   │ Working → Frozen Evidence  │
 └──────────────┬───────────────┘   └─────────────┬─────────────┘
                │                                 │
                ▼                                 │
@@ -418,7 +425,7 @@ PostGIS Result 会作为 Observation 进入 Evidence Ledger，随后可以被冻
 ├──────────────────────────────┤                  │
 │ RAG Tools                    │                  │
 │ Browser GIS Tools            │                  │
-│ PostGIS Tools                │                  │
+│ PostGIS / GeoSQL Tools       │                  │
 │ Clarify / Limitation         │                  │
 └───────┬───────────┬──────────┘                  │
         │           │                             │
@@ -430,8 +437,8 @@ PostGIS Result 会作为 Observation 进入 Evidence Ledger，随后可以被冻
        │                         │                 │
        ▼                         ▼                 │
 ┌──────────────────┐   ┌──────────────────────┐   │
-│ PostgreSQL       │   │ 2D OpenLayers        │   │
-│ pgvector/PostGIS │   │ 3D Cesium            │   │
+│ PostgreSQL       │   │ 2D OpenLayers (主路径)│   │
+│ pgvector/PostGIS │   │ 3D Cesium (基础预览冻结)│   │
 └──────────────────┘   └──────────────────────┘   │
                                                   │
                                                   ▼
@@ -442,6 +449,7 @@ PostGIS Result 会作为 Observation 进入 Evidence Ledger，随后可以被冻
                                               ▼
                                 ┌────────────────────────────┐
                                 │ Optional Grounding Reviewer │
+                                │ (EXECUTION_RECEIPT→repair)  │
                                 └─────────────┬──────────────┘
                                               ▼
                                 ┌────────────────────────────┐
@@ -563,7 +571,7 @@ python scripts/evaluate_geoai_agent_results.py path/to/results.json
 
 为确保演示与面试评审时的高可用与确定性（避免公网网络波动、跨网限制或临时连接中断风险），推荐通过本地一键启动或受控演示环境体验完整交互流程：
 
-- **本地演示入口**：启动前后端后直接访问 `http://localhost:3000`（详见下文[快速开始](#快速开始)）
+- **本地演示入口**：启动前后端后直接访问 `http://localhost:3000`（Windows 答辩/本地演示可直接运行 `powershell -ExecutionPolicy Bypass -File scripts/start_demo_stack.ps1`，内置 `OLLAMA_MODELS=D:\shl\ai-model` 与全栈端口/模型自检；详见下文[快速开始](#快速开始)）
 - **访客一键体验（免密直达）**：
   1. 打开系统登录页后，无需输入用户名或密码；
   2. 直接点击界面下方的 **【访客体验】** 按钮；
@@ -577,21 +585,21 @@ python scripts/evaluate_geoai_agent_results.py path/to/results.json
 进入工作台后，可按照以下标准化任务步骤进行端到端全链路操作演示：
 
 ```text
-[提问与检索] ───> [Agent多步规划与空间工具] ───> [2D/3D地图联动] ───> [Citation证据溯源]
+[提问与检索] ───> [Agent多步规划与空间工具] ───> [2D地图联动与合规结果投影] ───> [Citation证据溯源]
 ```
 
-1. **发起标准检索与地理分析**：
-   - 在左侧智能对话框中输入标准检索与空间查询指令，例如：
-     > *“请查询《国土空间规划城市体检评估规程》中关于生态空间与绿地服务半径的要求，并定位到相关行政区划图层。”*
+1. **发起标准检索与选址合规核查**：
+   - 在最右侧智能对话框 `Chat` 中通过 `Paperclip` 附件按钮上传拟建地块 GeoJSON / SHP（已登记文件以 `available_files` 徽标展示），并输入标准检索与空间查询指令，例如：
+     > *“请核查双流区拟建地块与高速公路安全退距管控带的压占情况，并分层渲染安全管控带、压占冲突区与扣减后合规净用地。”*
    - 或直接点击界面预设的快速示例问题。
-2. **观察 Agent Runtime 确定性执行**：
-   - 观察执行过程日志：系统基于 `MapContext` 收集视口状态，规划执行检索与 GIS 浏览器工具；
-   - 空间渲染联动：右侧地图自动响应定位，平移缩放到目标地理范围，并动态渲染对应矢量要素边界。
+2. **观察 Agent Runtime 确定性执行与三区联动**：
+   - 紧邻 `Chat` 左侧滑出的 `ComplianceResultPanel` 顶部实时展示 **4 步审查进度条**（查规范 → 查底图 → 空间计算 → 分层渲染），同步投影判定结论、原地块/压占/净用地面积指标及规范依据卡片；
+   - 主画布 **2D OpenLayers 地图**自动响应定位并批量渲染黄/红/绿合规图层，左下角 `GroupedLayerPanel` 提供底图、待审地块与合规结果三组图层显隐与定位控制。
 3. **核验严格证据链条（Citation）**：
    - 查看生成回答中的引用徽标 `[1]`、`[2]`；
-   - 点击徽标或右侧抽屉，查看底层绑定的 **Frozen Evidence**（规范原文切片、来源文件、章节号与段落高亮），验证真实无幻觉的 Grounding 审查机制。
-4. **2D/3D 地图视图无缝切换**：
-   - 点击工作台右上角的二维/三维模式切换按钮，平滑切换至 Cesium 3D 数字地球，体验倾斜摄影、大范围地形漫游与图层树显隐控制。
+   - 点击徽标或规范依据卡片，查看底层绑定的 **Frozen Evidence**（规范原文切片、来源文件、章节号与段落高亮），验证真实无幻觉的 Grounding 审查机制。
+4. **2D/3D 地图视图切换边界**：
+   - 点击工作台视图切换按钮可切至冻结预览态的 Cesium 3D 地球（仅支持 `locate_map`、`select_region`、`set_layer_visibility` 基础预览，不含倾斜摄影与三维合规叠加）；建设项目选址合规审查完整交互统一在 **2D OpenLayers** 完成。
 
 ---
 
@@ -604,7 +612,7 @@ python scripts/evaluate_geoai_agent_results.py path/to/results.json
      ![Login page](docs/screenshots/login-light.png)
    - **2D 地图工作台与规范联动**：标准检索、AI 问答、Citation 溯源、图层控制与地图联动
      ![2D map workspace](docs/screenshots/workspace-2d-map.png)
-   - **3D 数字地球与宏观地理展示**：空间要素渲染、多源底图融合与全屏三维视口
+   - **3D 数字地球预览视口（冻结预览边界）**：宏观地理范围定位与基础图层显隐展示
      ![3D globe workspace](docs/screenshots/workspace-3d-globe.png)
 2. **演示短录屏备选（1~2 分钟实操视频）**：
    - 建议在面试汇报前准备一段录制好的 1080P 操作短录屏（展示“访客登录 -> 提问规划 -> 地图自动联动渲染 -> 点击引用溯源”全闭环）；
@@ -619,12 +627,13 @@ python scripts/evaluate_geoai_agent_results.py path/to/results.json
 - Python 3.12+
 - FastAPI 0.119+
 - Pydantic v2 (2.13+)
-- LangGraph 1.2+ / LangChain-Core
+- 原生异步 `Controller -> Tool -> Observation` 循环（`loop.py` + `runtime.py`，`tool_schemas.py` 零 `langchain_core` 依赖）
 - SQLAlchemy Async
 - PostgreSQL + pgvector + PostGIS
 - MySQL
 - Redis
 - OpenAI-compatible LLM API
+- MCP Stdio Server (`geoai-compliance-mcp`)
 - pytest
 
 ### Frontend
@@ -632,24 +641,24 @@ python scripts/evaluate_geoai_agent_results.py path/to/results.json
 - React
 - TypeScript
 - Vite
-- OpenLayers
-- Cesium
+- OpenLayers (主工作台 + 多源底图回退)
+- Cesium (基础预览冻结)
 - Zustand
 - Vitest
 
 ### Agent / RAG
 
-- Agent Runtime / Controller Loop
-- LangGraph StateGraph Orchestration
-- Unified Tool Calling & Protocol Adaptation
-- Browser Continuation (Pause / Resume)
-- Evidence Ledger (Working / Frozen Evidence)
-- GeoSQL Spatial Query Engine
-- Structured Output & Protocol Repair
+- Native Async Agent Runtime / Controller Loop (`max_steps=24`)
+- Parallel Read-Only Server Tool Batching & KV Prefix-Cache Incremental Updates
+- Unified Tool Calling (`tool_schemas.py`) & Protocol Adaptation
+- Browser Continuation (Pause / Resume with `geometry_state`)
+- Evidence Ledger (Working / Frozen Evidence & Guardrail Rejections)
+- GeoSQL Spatial Query Engine (Pydantic `GeoQueryPlan` Schema + Parameterized SQL)
+- Structured Output & Protocol Repair (`answer_repair`)
 - Grounding Reviewer
 - Publication Boundary
-- Hybrid Retrieval
-- Spatial Tooling & Map Rendering Loop
+- Hybrid Retrieval (`RAG_MAX_CHUNKS_PER_DOC=2`, `threshold=0.35`)
+- Spatial Tooling & Batch Map Rendering Loop (`layers=[...]`, up to 10)
 
 ---
 
@@ -663,14 +672,21 @@ geo-rag-standard-assistant/
 │  └─ app/
 │     ├─ api/
 │     ├─ core/
+│     ├─ mcp/
+│     │  └─ compliance_mcp_server.py  # 只读 MCP 合规工具服务端 (geoai-compliance-mcp)
 │     ├─ models/
 │     └─ services/
 │        ├─ agent/
-│        │  ├─ graph/                  # LangGraph 编排状态机与规划迁移
-│        │  ├─ orchestration/          # Turn 周期、会话加载、工具调度与发布边界
-│        │  ├─ langchain_tooling.py     # 统一 Tool Calling schema 转换适配
+│        │  ├─ loop.py                 # 原生异步 Controller -> Tool -> Observation 循环
+│        │  ├─ tool_schemas.py         # 零 langchain_core 依赖 OpenAI Tool Schema 投影
+│        │  ├─ orchestration/          # Turn 周期、会话加载、浏览器恢复、工具调度与发布边界
+│        │  ├─ graph/                  # 历史测试兼容保留（生产主路径已切至 loop.py）
+│        │  ├─ langchain_tooling.py     # 已废弃兼容模块
 │        │  ├─ runtime.py
 │        │  ├─ controller.py
+│        │  ├─ turn_context.py
+│        │  ├─ geometry_store.py
+│        │  ├─ parameter_grounding.py
 │        │  ├─ tool_runtime.py
 │        │  ├─ tools.py
 │        │  ├─ evidence.py
@@ -679,7 +695,7 @@ geo-rag-standard-assistant/
 │        │  ├─ publication.py
 │        │  ├─ structured_candidate.py
 │        │  └─ model_client.py
-│        ├─ geosql/                    # GeoSQL 安全空间查询引擎 (Catalog/Compiler/Executor)
+│        ├─ geosql/                    # GeoSQL Pydantic GeoQueryPlan 校验与参数化空间查询引擎
 │        ├─ rag/
 │        └─ spatial_service.py
 │
@@ -687,6 +703,7 @@ geo-rag-standard-assistant/
 │  ├─ tests/
 │  └─ src/
 │     ├─ gis/
+│     │  ├─ basemapFallback.ts
 │     │  ├─ browserBridge.ts
 │     │  ├─ frontendExecutor.ts
 │     │  ├─ mapContext.ts
@@ -694,6 +711,7 @@ geo-rag-standard-assistant/
 │     │  ├─ userVectorCapabilities.ts
 │     │  └─ openlayersAdapter.ts
 │     └─ components/
+│        └─ compliance/                # ComplianceResultPanel / GroupedLayerPanel / projectComplianceReview
 │
 ├─ src/geoai/                # 离线数据工程工具集 (Offline Ingestion & Tools)
 │  ├─ data/                 # 国家标准定向检索、元数据抽取与正文清洗
@@ -701,9 +719,11 @@ geo-rag-standard-assistant/
 ├─ evals/
 │  └─ geoai_agent_36_tasks.json
 ├─ scripts/
+│  ├─ start_demo_stack.ps1  # 本地一键启动与端口/Ollama 模型自检脚本
 │  ├─ preflight_geoai_agent_e2e.py
 │  └─ evaluate_geoai_agent_results.py
 ├─ docs/                    # 文档中心（见 docs/README.md）
+│  ├─ thesis/               # 论文核心口径、开题材料、章节映射与实验报告
 │  ├─ prd/                  # 产品需求与标准语料审计
 │  ├─ architecture/         # 系统架构、4大能力域与前端工作台设计
 │  ├─ ops/                  # 部署、认证与发布运维
@@ -822,10 +842,11 @@ docker compose up -d
 pytest Backend/tests -q
 ```
 
-### Frontend GIS Contract
+### Frontend Unit & GIS Contract
 
 ```bash
 cd frontend
+npm run test:unit
 npm run test:gis
 ```
 
@@ -880,13 +901,20 @@ python scripts/preflight_geoai_agent_e2e.py
 
 文档总索引与后续新增文档存放规范见 [docs/README.md](docs/README.md)。
 
+论文与核心口径（推荐优先查阅）：
+
+- [THESIS-BRIEF.md](docs/thesis/THESIS-BRIEF.md) — 本科毕业论文《标准驱动的 WebGIS 智能空间合规审查方法与系统实现》核心口径总览（唯一真相源）
+- [PROPOSAL-MATERIALS.md](docs/thesis/PROPOSAL-MATERIALS.md) — 开题报告全套支撑材料（含 25 条核验参考文献与答辩问答）
+- [THESIS-OUTLINE-AND-READINESS.md](docs/thesis/THESIS-OUTLINE-AND-READINESS.md) — 六章论文目录映射与答辩就绪材料
+- [EXPERIMENTS-REPORT.md](docs/thesis/EXPERIMENTS-REPORT.md) — 实时数据库与真实大模型量化实验实测报告
+
 核心产品与架构文档：
 
-- [PRD-v1-site-selection-compliance.md](docs/prd/PRD-v1-site-selection-compliance.md) — 建设项目选址合规审查系统产品需求文档（当前锚点）
-- [STANDARDS-CORPUS-AUDIT.md](docs/prd/STANDARDS-CORPUS-AUDIT.md) — 标准语料 GIS 可执行性全面审计与待补清单
+- [PRD-v1-site-selection-compliance.md](docs/prd/PRD-v1-site-selection-compliance.md) — 建设项目选址合规审查系统产品需求文档（Delivered v1.0）
+- [STANDARDS-CORPUS-AUDIT.md](docs/prd/STANDARDS-CORPUS-AUDIT.md) — 324 份标准语料 GIS 可执行性审计与公开法规补库说明
 - [SYSTEM-ARCHITECTURE-AND-DOMAINS.md](docs/architecture/SYSTEM-ARCHITECTURE-AND-DOMAINS.md) — 系统总体架构与 4 大能力域代码映射
-- [FRONTEND-COMPLIANCE-WORKBENCH-DESIGN.md](docs/architecture/FRONTEND-COMPLIANCE-WORKBENCH-DESIGN.md) — 前端 2D 选址合规审查工作台设计
-- [MVP-1.0-IMPLEMENTATION-PLAN.md](docs/architecture/MVP-1.0-IMPLEMENTATION-PLAN.md) — 基础场景 1.0 最小代码改动清单
+- [FRONTEND-COMPLIANCE-WORKBENCH-DESIGN.md](docs/architecture/FRONTEND-COMPLIANCE-WORKBENCH-DESIGN.md) — 前端 2D 选址合规审查工作台设计（已落地）
+- [MVP-1.0-IMPLEMENTATION-PLAN.md](docs/architecture/MVP-1.0-IMPLEMENTATION-PLAN.md) — 基础场景 1.0 实施清单（已完成交付参考）
 - [RAG_SEARCH_FILTERS_RERANK.md](docs/architecture/RAG_SEARCH_FILTERS_RERANK.md) — 检索过滤与重排语义规范
 - [AI_ENGINEERING_STANDARDS.md](docs/architecture/AI_ENGINEERING_STANDARDS.md) — AI 辅助软件工程统一执行规范
 - [DEPLOY.md](docs/ops/DEPLOY.md) — 环境部署与运维指南

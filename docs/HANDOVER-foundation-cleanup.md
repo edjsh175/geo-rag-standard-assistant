@@ -1,5 +1,7 @@
 # 地基夯实与全面梳理总交接报告（`HANDOVER-foundation-cleanup`）
 
+> **历史里程碑快照提示**：本交接报告记录的是早期阶段 0“地基夯实与文档清理”里程碑，文中第五节列出的 3 项下一步动作均已全部落地。当前最新论文口径、实测实验结果与回归基线请查看 [THESIS-BRIEF.md](./thesis/THESIS-BRIEF.md)、[EXPERIMENTS-REPORT.md](./thesis/EXPERIMENTS-REPORT.md) 与 [PROPOSAL-MATERIALS.md](./thesis/PROPOSAL-MATERIALS.md)。
+
 > **3 分钟接管速览（你现在只需要看这里）**
 >
 > 1. **当前分支**：`chore/foundation-cleanup-v1`（基于 `main` 切出，完整保留了原有的 `.aoci/baseline.json`、`.aoci/config.json` 与 `PRD-v1-site-selection-compliance.md` 锚点）。
