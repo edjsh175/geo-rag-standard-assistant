@@ -4,6 +4,8 @@
 
 import json
 import logging
+import math
+import re
 from typing import List, Optional, Dict, Any, Sequence
 import asyncio
 
@@ -30,6 +32,30 @@ ALLOWED_GEOMETRY_TYPES = frozenset(
 
 MAX_GEOJSON_PAYLOAD_BYTES = 262144  # 256 KB
 MAX_OVERLAY_GEOMETRY_BYTES = 262144  # 256 KB
+
+
+def _escape_like_prefix(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"{escaped}%"
+
+
+_HIERARCHICAL_REGION_SEGMENT_RE = re.compile(
+    r".+?(?:特别行政区|自治区|自治州|自治县|自治旗|市辖区|市区|地区|林区|特区|省|市|盟|区|县|旗)"
+)
+_EXCLUSIVE_EDGE_BASES = frozenset({"right_of_way_edge", "input_geometry_boundary"})
+_LINE_GEOMETRY_TYPES = frozenset({"LineString", "MultiLineString"})
+
+
+def _is_line_geometry(geom: Any) -> bool:
+    if not isinstance(geom, dict):
+        return False
+    gtype = geom.get("type")
+    if gtype in _LINE_GEOMETRY_TYPES:
+        return True
+    if gtype == "GeometryCollection":
+        geoms = geom.get("geometries")
+        return isinstance(geoms, list) and len(geoms) > 0 and all(_is_line_geometry(g) for g in geoms)
+    return False
 
 
 def _validate_coord(coord: Any) -> None:
@@ -201,42 +227,101 @@ class SpatialService:
           if 0 found, raises RegionNotFoundError;
         - Prevents silent LIMIT 1 arbitrary resolution (requirement J-07).
         """
-        if not adcode and not region_name:
+        adcode_norm = adcode.strip() if isinstance(adcode, str) else None
+        region_name_norm = region_name.strip() if isinstance(region_name, str) else None
+        if not adcode_norm and not region_name_norm:
             raise ValueError("Must provide either adcode or region_name for region resolution")
 
         from sqlalchemy import text
 
         async with db_manager.get_postgres_session() as session:
-            if adcode:
+            if adcode_norm:
                 sql = text("SELECT adcode, region_name FROM spatial_regions WHERE adcode = :adcode")
-                rows = (await session.execute(sql, {"adcode": str(adcode)})).mappings().all()
+                rows = (await session.execute(sql, {"adcode": adcode_norm})).mappings().all()
                 if not rows:
-                    raise RegionNotFoundError(f"Administrative region with adcode '{adcode}' does not exist.")
+                    raise RegionNotFoundError(f"Administrative region with adcode '{adcode_norm}' does not exist.")
                 return {"adcode": rows[0]["adcode"], "region_name": rows[0]["region_name"]}
 
             # Exact match
             sql_exact = text(
                 "SELECT adcode, region_name FROM spatial_regions WHERE region_name = :region_name ORDER BY adcode ASC"
             )
-            rows = (await session.execute(sql_exact, {"region_name": str(region_name)})).mappings().all()
+            rows = (await session.execute(sql_exact, {"region_name": region_name_norm})).mappings().all()
             if len(rows) == 1:
                 return {"adcode": rows[0]["adcode"], "region_name": rows[0]["region_name"]}
             if len(rows) > 1:
                 candidates = [{"adcode": r["adcode"], "region_name": r["region_name"]} for r in rows]
-                raise RegionAmbiguityError(str(region_name), candidates)
+                raise RegionAmbiguityError(region_name_norm, candidates)
 
-            # Prefix / alias match (e.g. "四川" -> "四川省")
+            # Prefix / alias match (e.g. "四川" -> "四川省"), escaping LIKE wildcards
             sql_prefix = text(
-                "SELECT adcode, region_name FROM spatial_regions WHERE region_name LIKE :prefix ORDER BY adcode ASC"
+                "SELECT adcode, region_name FROM spatial_regions "
+                "WHERE region_name LIKE :prefix ESCAPE '\\' ORDER BY adcode ASC"
             )
-            prefix_rows = (await session.execute(sql_prefix, {"prefix": f"{region_name}%"})).mappings().all()
+            prefix_rows = (
+                await session.execute(sql_prefix, {"prefix": _escape_like_prefix(region_name_norm)})
+            ).mappings().all()
             if len(prefix_rows) == 1:
                 return {"adcode": prefix_rows[0]["adcode"], "region_name": prefix_rows[0]["region_name"]}
             if len(prefix_rows) > 1:
                 candidates = [{"adcode": r["adcode"], "region_name": r["region_name"]} for r in prefix_rows]
-                raise RegionAmbiguityError(str(region_name), candidates)
+                raise RegionAmbiguityError(region_name_norm, candidates)
 
-            raise RegionNotFoundError(f"Administrative region '{region_name}' does not exist.")
+            # Hierarchical composite name normalization with full-string coverage & strict parent validation
+            normalized_input = re.sub(r"\s+", "", region_name_norm)
+            hierarchical_segments = _HIERARCHICAL_REGION_SEGMENT_RE.findall(normalized_input)
+            if len(hierarchical_segments) >= 2 and "".join(hierarchical_segments) == normalized_input:
+                leaf_name = hierarchical_segments[-1]
+                parent_names = hierarchical_segments[:-1]
+                leaf_rows = (
+                    await session.execute(sql_exact, {"region_name": leaf_name})
+                ).mappings().all()
+                if not leaf_rows:
+                    leaf_rows = (
+                        await session.execute(sql_prefix, {"prefix": _escape_like_prefix(leaf_name)})
+                    ).mappings().all()
+
+                if leaf_rows:
+                    filtered = list(leaf_rows)
+                    for parent_name in parent_names:
+                        parent_rows = (
+                            await session.execute(sql_exact, {"region_name": parent_name})
+                        ).mappings().all()
+                        if not parent_rows:
+                            parent_rows = (
+                                await session.execute(
+                                    sql_prefix,
+                                    {"prefix": _escape_like_prefix(parent_name)},
+                                )
+                            ).mappings().all()
+                        if not parent_rows:
+                            raise RegionNotFoundError(
+                                f"Administrative region '{region_name_norm}' does not exist (unknown parent '{parent_name}')."
+                            )
+                        parent_prefixes: list[str] = []
+                        for pr in parent_rows:
+                            parent_code = str(pr["adcode"])
+                            if parent_code.endswith("0000"):
+                                parent_prefixes.append(parent_code[:2])
+                            elif parent_code.endswith("00"):
+                                parent_prefixes.append(parent_code[:4])
+                            else:
+                                parent_prefixes.append(parent_code)
+                        filtered = [
+                            r
+                            for r in filtered
+                            if any(str(r["adcode"]).startswith(pfx) for pfx in parent_prefixes)
+                        ]
+                        if not filtered:
+                            raise RegionNotFoundError(
+                                f"Administrative region '{region_name_norm}' does not exist (parent '{parent_name}' mismatch)."
+                            )
+                    if len(filtered) == 1:
+                        return {"adcode": filtered[0]["adcode"], "region_name": filtered[0]["region_name"]}
+                    candidates = [{"adcode": r["adcode"], "region_name": r["region_name"]} for r in filtered]
+                    raise RegionAmbiguityError(region_name_norm, candidates)
+
+            raise RegionNotFoundError(f"Administrative region '{region_name_norm}' does not exist.")
 
     async def _resolve_operand(self, operand: Dict[str, Any]) -> Dict[str, Any]:
         """Resolve region operand to a verified, unambiguous identity before constructing SQL."""
@@ -505,11 +590,13 @@ class SpatialService:
         geometry: Optional[Dict[str, Any]] = None,
         geometries: Optional[Sequence[Dict[str, Any]]] = None,
         distance_m: Optional[float] = None,
+        half_width_m: float = 0.0,
+        boundary_basis: Optional[str] = None,
     ) -> Dict[str, Any]:
         """基于 PostGIS 真实地理坐标系 (geography) 计算米级缓冲区。
 
         - 传入 `center` 时保持向后兼容，直接返回缓冲区 GeoJSON 几何体；
-        - 传入 `geometry`（Point/LineString/Polygon 等）时返回结构化结果，含 `geometry`、`distance_m`、`area_m2`、`bbox`；
+        - 传入 `geometry`（Point/LineString/Polygon 等）时返回结构化结果，含 `geometry`、`distance_m`、`half_width_m`、`effective_distance_m`、`boundary_basis`、`area_m2`、`bbox`；
         - 传入 `geometries`（多条同类管控要素）时先在 PostGIS 中 `ST_Union` 聚合后再做测地缓冲，并返回 `source_feature_count`。
         """
         provided_targets = sum(x is not None for x in (center, geometry, geometries))
@@ -517,9 +604,29 @@ class SpatialService:
             raise ValueError("create_buffer requires exactly one of center, geometry, or geometries")
 
         effective_distance = distance_m if distance_m is not None else distance
-        if effective_distance is None or float(effective_distance) <= 0:
+        if effective_distance is None:
             raise ValueError("buffer distance must be positive")
         dist_val = float(effective_distance)
+        if not math.isfinite(dist_val) or dist_val <= 0:
+            raise ValueError("buffer distance must be positive and finite")
+        half_width_val = float(half_width_m or 0.0)
+        if not math.isfinite(half_width_val) or half_width_val < 0 or half_width_val > 100.0:
+            raise ValueError("half_width_m must be a finite number between 0 and 100 meters")
+        resolved_basis = (
+            str(boundary_basis).strip()
+            if isinstance(boundary_basis, str) and boundary_basis.strip()
+            else ("centerline_with_half_width" if half_width_val > 0 else "input_geometry_boundary")
+        )
+        if half_width_val > 0:
+            if center is not None:
+                raise ValueError("half_width_m is not applicable to point center buffers")
+            if resolved_basis in _EXCLUSIVE_EDGE_BASES:
+                raise ValueError(f"half_width_m > 0 conflicts with boundary_basis='{resolved_basis}'")
+            if geometry is not None and not _is_line_geometry(geometry):
+                raise ValueError("half_width_m > 0 is only supported for LineString/MultiLineString geometries")
+            if geometries is not None and not all(_is_line_geometry(item) for item in geometries):
+                raise ValueError("half_width_m > 0 is only supported for LineString/MultiLineString geometries")
+        total_radius_m = dist_val + half_width_val
 
         from sqlalchemy import text
 
@@ -528,7 +635,7 @@ class SpatialService:
             if not geom_list:
                 raise ValueError("geometries must be a non-empty sequence")
             geom_exprs: List[str] = []
-            params: Dict[str, Any] = {"distance": dist_val}
+            params: Dict[str, Any] = {"distance": total_radius_m}
             for idx, item in enumerate(geom_list):
                 validate_geojson_geometry(item)
                 param_name = f"geojson_{idx}"
@@ -562,6 +669,9 @@ class SpatialService:
                 "operation": "buffer",
                 "geometry": geom,
                 "distance_m": dist_val,
+                "half_width_m": half_width_val,
+                "effective_distance_m": total_radius_m,
+                "boundary_basis": resolved_basis,
                 "area_m2": float(row.get("area_m2") or 0.0),
                 "bbox": row.get("bbox"),
                 "source_feature_count": len(geom_list),
@@ -593,7 +703,7 @@ class SpatialService:
                         sql,
                         {
                             "geojson": json.dumps(geometry, ensure_ascii=False),
-                            "distance": dist_val,
+                            "distance": total_radius_m,
                         },
                     )
                 ).mappings().one()
@@ -604,6 +714,9 @@ class SpatialService:
                 "operation": "buffer",
                 "geometry": geom,
                 "distance_m": dist_val,
+                "half_width_m": half_width_val,
+                "effective_distance_m": total_radius_m,
+                "boundary_basis": resolved_basis,
                 "area_m2": float(row.get("area_m2") or 0.0),
                 "bbox": row.get("bbox"),
             }

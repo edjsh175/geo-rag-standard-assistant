@@ -212,6 +212,22 @@ export const ComplianceResultPanel: React.FC<ComplianceResultPanelProps> = ({
                 </span>
               </div>
               <p className="text-xs leading-relaxed text-on-background/85">{model.verdictReason}</p>
+              {model.verdict === 'CONFLICT' && model.rigidityTier === 'HARD_VETO' && (
+                <div
+                  data-rigidity-tier="HARD_VETO"
+                  className="mt-2 rounded-lg px-2.5 py-2 bg-red-600/12 border border-red-600/35 space-y-1"
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-red-700 dark:text-red-300">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>触发刚性禁建否决（一票否决类管控区）</span>
+                  </div>
+                  {model.hardVetoReasons?.map((reason, idx) => (
+                    <p key={idx} className="text-xs leading-relaxed text-red-700/90 dark:text-red-300/90">
+                      {reason}
+                    </p>
+                  ))}
+                </div>
+              )}
               {model.verdict === 'INSUFFICIENT_EVIDENCE' && model.missingEvidenceNotes.length > 0 && (
                 <ul className="pt-1 space-y-1 border-t border-outline/60">
                   {model.missingEvidenceNotes.map((note, idx) => (
@@ -276,21 +292,49 @@ export const ComplianceResultPanel: React.FC<ComplianceResultPanelProps> = ({
                     <div className="rounded-lg p-2.5 bg-on-background/[0.02] border border-outline space-y-1.5">
                       <div className="text-xs font-medium text-on-background/60">多约束分项压占明细</div>
                       <ul className="space-y-1">
-                        {model.metrics.constraintBreakdowns.map((item, idx) => (
-                          <li
-                            key={`${item.label}-${idx}`}
-                            className="flex items-center justify-between gap-2 text-xs text-on-background/75"
-                          >
-                            <span className="truncate">{item.label}</span>
-                            <span className="font-mono tabular-nums shrink-0 text-red-600 dark:text-red-400">
-                              {formatComplianceArea(item.overlapAreaM2)}
-                            </span>
-                          </li>
-                        ))}
+                        {model.metrics.constraintBreakdowns.map((item, idx) => {
+                          const hasOverlap = item.overlapAreaM2 > 0;
+                          return (
+                            <li
+                              key={`${item.label}-${idx}`}
+                              className="flex items-center justify-between gap-2 text-xs text-on-background/75"
+                            >
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="truncate">{item.label}</span>
+                                {!hasOverlap ? (
+                                  <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
+                                    未压占
+                                  </span>
+                                ) : item.rigidity === 'HARD_VETO' ? (
+                                  <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium bg-red-600/15 text-red-700 dark:text-red-300 border border-red-600/30">
+                                    刚性否决
+                                  </span>
+                                ) : item.rigidity === 'DEDUCTIBLE_SETBACK' ? (
+                                  <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                                    可扣减退让
+                                  </span>
+                                ) : null}
+                              </div>
+                              <span
+                                className={cn(
+                                  'font-mono tabular-nums shrink-0',
+                                  hasOverlap
+                                    ? 'text-red-600 dark:text-red-400'
+                                    : 'text-emerald-600 dark:text-emerald-400'
+                                )}
+                              >
+                                {formatComplianceArea(item.overlapAreaM2)}
+                              </span>
+                            </li>
+                          );
+                        })}
                       </ul>
                     </div>
                   )}
                   <p className="text-xs text-on-background/50">{model.metrics.crsNote}</p>
+                  {model.metrics.boundaryBasisNote && (
+                    <p className="text-xs text-on-background/60">{model.metrics.boundaryBasisNote}</p>
+                  )}
                 </div>
               ) : (
                 <p className="text-xs text-on-background/50">

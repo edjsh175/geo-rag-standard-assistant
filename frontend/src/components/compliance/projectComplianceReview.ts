@@ -14,6 +14,7 @@ import type {
   ComplianceStepState,
   ComplianceStepStatus,
   ComplianceVerdict,
+  ConstraintRigidity,
 } from './types';
 
 export interface ProjectComplianceReviewInput {
@@ -65,6 +66,7 @@ const extractPreferredDistanceMeters = (
   excerpt: string,
   bufferDistancesM: number[],
   fallbackBufferDistanceM?: number,
+  allowFallback = true,
 ): number | undefined => {
   const matches = Array.from(excerpt.matchAll(DISTANCE_METERS_REGEX))
     .map((m) => Number(m[1]))
@@ -75,6 +77,9 @@ const extractPreferredDistanceMeters = (
       return matchedActive;
     }
     return matches[0];
+  }
+  if (!allowFallback || bufferDistancesM.length > 1) {
+    return undefined;
   }
   return fallbackBufferDistanceM;
 };
@@ -98,8 +103,8 @@ const round2 = (value: number): number => Math.round(value * 100) / 100;
 export const sanitizeClauseSummary = (raw: string): string => {
   if (!raw) return '';
   const cleaned = raw
-    // Strip HTML tags such as <table><tr><td ...> from MinerU OCR excerpts
-    .replace(/<[^>]+>/g, ' ')
+    // Strip valid HTML/XML tags (e.g. <table><tr><td ...>) without deleting math inequalities like "<100m 且 >24m"
+    .replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?\/?>/g, ' ')
     // Strip Markdown heading prefixes, bold/italic markers, and table pipes
     .replace(/^#{1,6}\s+/gm, '')
     .replace(/[*_`~]/g, '')
@@ -225,18 +230,30 @@ const inferParameterName = (title: string, excerpt: string): string => {
   return '安全退距 / 管控要求';
 };
 
+export const inferConstraintRigidity = (text: string): ConstraintRigidity => {
+  if (/生态保护红线|生态红线|永久基本农田|饮用水源一级|一级保护区|禁建区|DEMO-ECO/i.test(text)) {
+    return 'HARD_VETO';
+  }
+  if (/公路|高速|铁路|河道|管控带|缓冲|退距|建筑控制区|安全保护区/i.test(text)) {
+    return 'DEDUCTIBLE_SETBACK';
+  }
+  return 'ADVISORY';
+};
+
 const extractBufferInfo = (tools: AgentToolItem[]) => {
   const bufferTools = tools.filter((tool) => tool.toolName === 'create_buffer');
   const bufferDistancesM: number[] = [];
   const sourceEvidenceIds: string[] = [];
   let hasFailedBuffer = false;
+  let boundaryBasisNote: string | undefined;
 
   for (const tool of bufferTools) {
     if (tool.status === 'failed') {
       hasFailedBuffer = true;
       continue;
     }
-    const output = asRecord(tool.output);
+    const rawOutput = asRecord(tool.output);
+    const output = asRecord(rawOutput?.result) ?? rawOutput;
     const args = asRecord(tool.arguments);
     const dist =
       asFiniteNumber(output?.distance_m) ??
@@ -245,6 +262,12 @@ const extractBufferInfo = (tools: AgentToolItem[]) => {
       asFiniteNumber(args?.distance);
     if (dist !== undefined && dist > 0 && !bufferDistancesM.includes(dist)) {
       bufferDistancesM.push(dist);
+    }
+    const halfWidth = asFiniteNumber(output?.half_width_m) ?? asFiniteNumber(args?.half_width_m);
+    const effDist = asFiniteNumber(output?.effective_distance_m);
+    if (halfWidth !== undefined && halfWidth > 0 && !boundaryBasisNote) {
+      const total = effDist ?? (dist !== undefined ? dist + halfWidth : halfWidth);
+      boundaryBasisNote = `几何基准：含中心线半幅修正 +${halfWidth} m（实际缓冲半径 ${total} m）`;
     }
     const evId =
       (typeof output?.source_evidence_id === 'string' && output.source_evidence_id.trim()) ||
@@ -261,6 +284,7 @@ const extractBufferInfo = (tools: AgentToolItem[]) => {
     sourceEvidenceId: sourceEvidenceIds[0],
     sourceEvidenceIds,
     hasFailedBuffer,
+    boundaryBasisNote,
   };
 };
 
@@ -289,7 +313,11 @@ const extractMetrics = (
   tools: AgentToolItem[],
   bufferDistanceM?: number,
   bufferDistancesM: number[] = []
-): { metrics: ComplianceSpatialMetrics | null; explicitOverlapping?: boolean } => {
+): {
+  metrics: ComplianceSpatialMetrics | null;
+  explicitOverlapping?: boolean;
+  singleConstraintRigidity?: ConstraintRigidity;
+} => {
   const overlayTools = tools.filter(
     (tool) => tool.toolName === 'spatial_overlay' && tool.status === 'succeeded'
   );
@@ -401,6 +429,7 @@ const extractMetrics = (
           overlapAreaM2: round2(item.overlapAreaM2),
           overlapRatioPct:
             resolvedSite > 0 ? round2((item.overlapAreaM2 / resolvedSite) * 100) : item.overlapRatioPct,
+          rigidity: inferConstraintRigidity(item.label),
         }))
       : undefined;
 
@@ -416,6 +445,9 @@ const extractMetrics = (
       constraintBreakdowns,
     },
     explicitOverlapping,
+    singleConstraintRigidity: singleIntersection
+      ? inferConstraintRigidity(singleIntersection.label)
+      : undefined,
   };
 };
 
@@ -434,7 +466,13 @@ const extractRules = (
     const title = (citation.title || '未命名规范条文').trim();
     const excerpt = (citation.excerpt || '').trim();
     const codeMatch = `${title} ${excerpt}`.match(STANDARD_CODE_REGEX);
-    const paramMeters = extractPreferredDistanceMeters(excerpt, bufferDistancesM, bufferDistanceM);
+    const isHardVetoRule = inferConstraintRigidity(`${title} ${excerpt}`) === 'HARD_VETO';
+    const paramMeters = extractPreferredDistanceMeters(
+      excerpt,
+      bufferDistancesM,
+      bufferDistanceM,
+      !isHardVetoRule
+    );
     const key = citation.document_id || `${title}:${index}`;
     if (seenKeys.has(key)) return;
     seenKeys.add(key);
@@ -485,8 +523,13 @@ const extractRules = (
         seenKeys.add(key);
 
         const codeMatch = `${title} ${excerpt}`.match(STANDARD_CODE_REGEX);
-        const distMatch = excerpt.match(DISTANCE_METERS_REGEX);
-        const paramMeters = distMatch ? Number(distMatch[1]) : bufferDistanceM;
+        const isHardVetoRule = inferConstraintRigidity(`${title} ${excerpt}`) === 'HARD_VETO';
+        const paramMeters = extractPreferredDistanceMeters(
+          excerpt,
+          bufferDistancesM,
+          bufferDistanceM,
+          !isHardVetoRule
+        );
 
         rules.push({
           evidenceId: evId,
@@ -658,13 +701,19 @@ export function projectComplianceReview({
 }: ProjectComplianceReviewInput): ComplianceReviewPanelModel {
   const tools = extractToolItems(turn);
   const steps = buildSteps(tools);
-  const { bufferDistanceM, bufferDistancesM, sourceEvidenceId, hasFailedBuffer } =
+  const { bufferDistanceM, bufferDistancesM, sourceEvidenceId, hasFailedBuffer, boundaryBasisNote } =
     extractBufferInfo(tools);
-  const { metrics, explicitOverlapping } = extractMetrics(
+  const { metrics: rawMetrics, explicitOverlapping, singleConstraintRigidity } = extractMetrics(
     tools,
     bufferDistanceM,
     bufferDistancesM
   );
+  const metrics = rawMetrics
+    ? {
+        ...rawMetrics,
+        ...(boundaryBasisNote ? { boundaryBasisNote } : {}),
+      }
+    : null;
   const rules = extractRules(
     tools,
     citations,
@@ -716,10 +765,42 @@ export function projectComplianceReview({
       : missingEvidenceNotes[0] || '当前证据尚不足以给出最终合规判定。';
   }
 
+  const hardVetoReasons: string[] = [];
+  if (verdict === 'CONFLICT') {
+    const hasMultiBreakdown = Boolean(metrics?.constraintBreakdowns && metrics.constraintBreakdowns.length > 0);
+    const vetoBreakdown = metrics?.constraintBreakdowns?.some(
+      (item) => item.overlapAreaM2 > 0 && item.rigidity === 'HARD_VETO'
+    );
+    const vetoConflictLayer = layers.some(
+      (layer) =>
+        layer.role === 'overlap_conflict' &&
+        (layer.featureCount === undefined || layer.featureCount > 0) &&
+        inferConstraintRigidity(layer.label) === 'HARD_VETO'
+    );
+    const singleConstraintVeto =
+      !hasMultiBreakdown &&
+      (singleConstraintRigidity === 'HARD_VETO' ||
+        (rules.length > 0 &&
+          rules.every(
+            (rule) => inferConstraintRigidity(`${rule.standardTitle} ${rule.parameterName}`) === 'HARD_VETO'
+          )));
+    if (vetoBreakdown || vetoConflictLayer || singleConstraintVeto) {
+      hardVetoReasons.push('涉及生态保护红线 / 永久基本农田等刚性禁建区压占，原则上不得仅靠扣减面积实施建设，须依法避让或开展法定调规论证。');
+    }
+  }
+  const rigidityTier: ConstraintRigidity | undefined =
+    verdict === 'CONFLICT'
+      ? hardVetoReasons.length > 0
+        ? 'HARD_VETO'
+        : 'DEDUCTIBLE_SETBACK'
+      : undefined;
+
   return {
     turnId: turn?.turnId ?? 'idle',
     verdict,
     verdictReason,
+    rigidityTier,
+    hardVetoReasons: hardVetoReasons.length > 0 ? hardVetoReasons : undefined,
     activeRegionName: activeRegionName || undefined,
     hasActivity,
     steps,

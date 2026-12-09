@@ -6,6 +6,8 @@ export type WorkspaceMode = 'knowledge' | 'compliance';
 
 export type ComplianceVerdict = 'COMPLIANT' | 'CONFLICT' | 'INSUFFICIENT_EVIDENCE';
 
+export type ConstraintRigidity = 'HARD_VETO' | 'DEDUCTIBLE_SETBACK' | 'ADVISORY';
+
 export interface ComplianceRuleEvidence {
   evidenceId: string;
   citationId?: string;
@@ -24,6 +26,7 @@ export interface ComplianceConstraintBreakdown {
   overlapAreaM2: number;
   overlapRatioPct?: number;
   sourceEvidenceId?: string;
+  rigidity?: ConstraintRigidity;
 }
 
 export interface ComplianceSpatialMetrics {
@@ -34,6 +37,7 @@ export interface ComplianceSpatialMetrics {
   overlapRatioPct: number;
   netUsableAreaM2: number;
   crsNote: string;
+  boundaryBasisNote?: string;
   constraintBreakdowns?: ComplianceConstraintBreakdown[];
 }
 
@@ -61,6 +65,8 @@ export interface ComplianceReviewPanelModel {
   turnId: string;
   verdict: ComplianceVerdict;
   verdictReason: string;
+  rigidityTier?: ConstraintRigidity;
+  hardVetoReasons?: string[];
   activeRegionName?: string;
   hasActivity: boolean;
   steps: ComplianceStepStatus[];

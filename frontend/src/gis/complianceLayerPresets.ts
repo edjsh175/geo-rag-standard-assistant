@@ -89,12 +89,15 @@ export const COMPLIANCE_ROLE_META: Record<ComplianceLayerRole, ComplianceLayerRo
 const EXPLICIT_PREFIX_RULES: Array<{ role: ComplianceLayerRole; pattern: RegExp }> = [
   { role: 'overlap_conflict', pattern: /^\[压占冲突\]/i },
   { role: 'net_usable', pattern: /^\[合规净用地\]/i },
-  { role: 'buffer_zone', pattern: /^\[(?:安全)?(?:退距)?管控带\]|^\[退距\]/i },
+  { role: 'buffer_zone', pattern: /^\[(?:安全)?(?:退距)?管控带\]|^\[退距\]|^\[控制区\]/i },
   { role: 'site', pattern: /^\[待审地块\]/i },
-  { role: 'site', pattern: /^(?:site|parcel)(?:[_\s-].*)?\.(?:geojson|json|shp|zip)$/i },
   {
     role: 'site',
-    pattern: /^(?!.*(?:压占|冲突|违规|净用地|净地|管控带|缓冲|退距|overlap|intersection|buffer|setback|usable|difference)).*(?:拟建(?:用地|地块|项目)|待审(?:用地|地块))/i,
+    pattern: /^(?:site|parcel)(?:[_\s-](?!.*(?:buffer|setback|usable|overlap|intersection|difference)).*)?\.(?:geojson|json|shp|zip)$/i,
+  },
+  {
+    role: 'site',
+    pattern: /^(?!.*(?:压占|冲突|违规|净用地|净地|合规用地|可用地|管控带|控制区|缓冲|退距|红线|overlap|intersection|buffer|setback|usable|difference)).*(?:拟建(?:用地|地块|项目)|待审(?:用地|地块))/i,
   },
 ];
 

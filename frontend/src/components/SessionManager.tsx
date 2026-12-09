@@ -78,6 +78,8 @@ export const SessionManager: React.FC<SessionManagerProps> = ({
     setBusyId(id);
     try {
       await action();
+    } catch (error) {
+      console.warn('会话操作失败:', error);
     } finally {
       setBusyId(null);
     }

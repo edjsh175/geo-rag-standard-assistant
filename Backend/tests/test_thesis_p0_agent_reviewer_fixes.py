@@ -943,7 +943,7 @@ async def test_create_buffer_guardrail_rejection_records_postgis_evidence_and_pr
 @pytest.mark.asyncio
 async def test_retrieve_kb_soft_loop_limit_and_max_steps_24_and_create_buffer_spec() -> None:
     req = AgentRunRequest(question="test", session_id="s1", principal_id="u1")
-    assert req.max_steps == 24
+    assert req.max_steps == 32
 
     buf_spec = build_default_tool_registry().get("create_buffer")
     assert "ecological_redline" in buf_spec.avoid_when

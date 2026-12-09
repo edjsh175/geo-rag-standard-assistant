@@ -4,9 +4,43 @@ import { GisExecutionError } from './contracts';
 
 type BrowserFile = Pick<File, 'name' | 'arrayBuffer' | 'text'>;
 type DatasetRecord = AvailableVectorFile & {
+  fingerprint: string;
+  superseded?: boolean;
   dataset:
     | { format: 'geojson'; name: string; file: BrowserFile }
     | { format: 'shapefile'; name: string; shp: BrowserFile; dbf: BrowserFile; shx?: BrowserFile; prj?: BrowserFile };
+};
+
+const computeFingerprint = (bytes: Uint8Array): string => {
+  // Fast deterministic FNV-1a 32-bit digest + length for synchronous/offline-safe dedup
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i += 1) {
+    hash ^= bytes[i];
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${bytes.length}:${(hash >>> 0).toString(16)}`;
+};
+
+const findExistingByNameAndFormat = (
+  name: string,
+  format: AvailableVectorFile['format'],
+  fingerprint: string,
+): DatasetRecord | null => {
+  const normalizedName = name.trim().toLowerCase();
+  for (const existing of records.values()) {
+    if (
+      !existing.superseded &&
+      existing.format === format &&
+      existing.name.trim().toLowerCase() === normalizedName
+    ) {
+      if (existing.fingerprint === fingerprint) {
+        return existing;
+      }
+      // Keep old file_ref resolvable for in-flight Agent turns, only hide superseded entry from UI list
+      existing.superseded = true;
+    }
+  }
+  return null;
 };
 
 const records = new Map<string, DatasetRecord>();
@@ -96,29 +130,31 @@ const fromZip = async (file: BrowserFile): Promise<BrowserFile[]> => {
   }));
 };
 
-const removeDuplicateByNameAndFormat = (name: string, format: AvailableVectorFile['format']) => {
-  const normalizedName = name.trim().toLowerCase();
-  for (const [ref, existing] of records.entries()) {
-    if (existing.format === format && existing.name.trim().toLowerCase() === normalizedName) {
-      records.delete(ref);
-    }
-  }
-};
-
 export const registerVectorDataset = async (input: FileList | File[]): Promise<AvailableVectorFile> => {
   let files: BrowserFile[] = Array.from(input);
   if (files.length === 1 && splitName(files[0].name).ext === 'zip') {
     files = await fromZip(files[0]);
   }
   if (files.length === 1 && ['geojson', 'json'].includes(splitName(files[0].name).ext)) {
-    validateGeoJsonText(await files[0].text());
+    const rawText = await files[0].text();
+    validateGeoJsonText(rawText);
     const { base } = splitName(files[0].name);
-    removeDuplicateByNameAndFormat(base, 'geojson');
+    const fingerprint = computeFingerprint(new TextEncoder().encode(rawText));
+    const identical = findExistingByNameAndFormat(base, 'geojson', fingerprint);
+    if (identical) {
+      return {
+        file_ref: identical.file_ref,
+        name: identical.name,
+        format: identical.format,
+        parts: [...identical.parts],
+      };
+    }
     const record: DatasetRecord = {
       file_ref: `vf_${crypto.randomUUID()}`,
       name: base,
       format: 'geojson',
       parts: [splitName(files[0].name).ext],
+      fingerprint,
       dataset: { format: 'geojson', name: base, file: files[0] },
     };
     records.set(record.file_ref, record);
@@ -131,12 +167,24 @@ export const registerVectorDataset = async (input: FileList | File[]): Promise<A
   if (!shp || !dbf || indexed.some((item) => item.base.toLowerCase() !== shp.base.toLowerCase())) {
     throw new GisExecutionError('INVALID_ARGUMENT', 'Shapefile 需要同名 .shp 与 .dbf，可附带 .shx/.prj，或选择单个 ZIP');
   }
-  removeDuplicateByNameAndFormat(shp.base, 'shapefile');
+  const shpBytes = new Uint8Array(await shp.file.arrayBuffer());
+  const dbfBytes = new Uint8Array(await dbf.file.arrayBuffer());
+  const fingerprint = `${computeFingerprint(shpBytes)}|${computeFingerprint(dbfBytes)}`;
+  const identical = findExistingByNameAndFormat(shp.base, 'shapefile', fingerprint);
+  if (identical) {
+    return {
+      file_ref: identical.file_ref,
+      name: identical.name,
+      format: identical.format,
+      parts: [...identical.parts],
+    };
+  }
   const record: DatasetRecord = {
     file_ref: `vf_${crypto.randomUUID()}`,
     name: shp.base,
     format: 'shapefile',
     parts: indexed.map((item) => item.ext),
+    fingerprint,
     dataset: {
       format: 'shapefile',
       name: shp.base,
@@ -157,4 +205,9 @@ export const resolveVectorDataset = (fileRef: string): DatasetRecord['dataset'] 
 };
 
 export const listVectorDatasets = (): AvailableVectorFile[] =>
-  [...records.values()].map(({ dataset: _dataset, ...summary }) => ({ ...summary, parts: [...summary.parts] }));
+  [...records.values()]
+    .filter((record) => !record.superseded)
+    .map(({ dataset: _dataset, fingerprint: _fp, superseded: _sup, ...summary }) => ({
+      ...summary,
+      parts: [...summary.parts],
+    }));

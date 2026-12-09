@@ -312,8 +312,8 @@ export default function App() {
         if (cancelled) return;
 
         setBootBaseReady(true);
-        setBootStatus(map.viewMode === '3D' ? '正在准备三维地图引擎' : '正在准备二维地图引擎');
-        setBootDetail('地图引擎初始化完成后将自动进入主界面。');
+        setBootStatus('正在准备地图引擎');
+        setBootDetail('地图引擎初始化完成后即可进入主界面。');
       } catch (error) {
         if (cancelled) return;
         setBootError(getBootErrorMessage(error));
@@ -325,7 +325,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [bootRetryKey, map.viewMode]);
+  }, [bootRetryKey]);
 
   useEffect(() => {
     if (bootError || !bootBaseReady || !map.mapReady[map.viewMode] || bootStage !== 'loading') return;

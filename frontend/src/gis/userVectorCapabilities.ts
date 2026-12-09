@@ -167,13 +167,37 @@ export const createUserVectorCapabilities = (
       if (matched === 0 || ![minX, minY, maxX, maxY].every(Number.isFinite)) {
         return { fitted: false };
       }
+      const size = map.getSize();
+      const canAnimate =
+        typeof requestAnimationFrame === 'function' &&
+        (typeof document === 'undefined' || !document.hidden) &&
+        Boolean(size && size[0] > 0 && size[1] > 0);
+      const duration = canAnimate ? 500 : 0;
       await new Promise<void>((resolve) => {
-        map.getView().fit([minX, minY, maxX, maxY], {
-          duration: 500,
-          padding: getFitPadding(),
-          maxZoom: 16,
-          callback: () => resolve(),
-        });
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        const timer = duration > 0 ? setTimeout(finish, duration + 300) : null;
+        try {
+          map.getView().fit([minX, minY, maxX, maxY], {
+            duration,
+            padding: getFitPadding(),
+            maxZoom: 16,
+            callback: () => {
+              if (timer) clearTimeout(timer);
+              finish();
+            },
+          });
+          if (duration === 0) {
+            finish();
+          }
+        } catch {
+          if (timer) clearTimeout(timer);
+          finish();
+        }
       });
       return { fitted: true, layer_count: matched };
     },

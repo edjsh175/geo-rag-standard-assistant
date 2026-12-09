@@ -270,7 +270,7 @@ class RedisDistributedSessionLock(DistributedSessionLock):
     end
     """
 
-    def __init__(self, redis_client=None, ttl_seconds: int = 60) -> None:
+    def __init__(self, redis_client=None, ttl_seconds: int = 240) -> None:
         self._redis_client = redis_client
         self._ttl_ms = int(ttl_seconds * 1000)
         self._tokens: dict[tuple[str, str], str] = {}

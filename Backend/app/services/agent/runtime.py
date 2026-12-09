@@ -72,8 +72,8 @@ class AgentRunRequest:
     principal_id: str
     reviewer_enabled: bool = False
     thinking: bool = False
-    max_steps: int = 24
-    max_elapsed_seconds: float = 180.0
+    max_steps: int = 32
+    max_elapsed_seconds: float = 240.0
     request_context: Mapping[str, Any] = field(default_factory=dict)
     continuation_token: str | None = None
     browser_tool_receipt: Mapping[str, Any] | None = None

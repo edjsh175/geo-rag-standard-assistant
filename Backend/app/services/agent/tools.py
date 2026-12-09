@@ -167,11 +167,24 @@ class SpatialOverlayInput(BaseModel):
 
 
 class CreateBufferInput(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     center: tuple[float, float] | None = None
     geometry: dict[str, Any] | None = None
     geometry_ref: str | None = Field(None, min_length=1)
     geometry_refs: list[str] | None = Field(None, min_length=1)
-    distance_m: float = Field(..., gt=0)
+    distance_m: float = Field(..., gt=0, le=100_000.0)
+    half_width_m: float = Field(
+        0.0,
+        ge=0.0,
+        le=100.0,
+        description="可选：道路/河道中心线折算至用地外缘的半幅路宽修正（米，默认 0）。仅限线要素且合规模式下须有权威依据。",
+    )
+    boundary_basis: str | None = Field(
+        None,
+        max_length=80,
+        description="可选：缓冲起算基准说明（如 centerline_with_half_width / right_of_way_edge / input_geometry_boundary）",
+    )
     source_evidence_id: str | None = Field(
         None,
         min_length=1,
@@ -194,6 +207,12 @@ class CreateBufferInput(BaseModel):
             raise ValueError(
                 "create_buffer requires exactly one of center or geometry (or geometry_ref / geometry_refs)"
             )
+        if self.half_width_m > 0:
+            if self.center is not None:
+                raise ValueError("half_width_m is not applicable to point center buffers")
+            basis_norm = (self.boundary_basis or "").strip()
+            if basis_norm in {"right_of_way_edge", "input_geometry_boundary"}:
+                raise ValueError(f"half_width_m > 0 conflicts with boundary_basis='{basis_norm}'")
         if self.center is not None:
             lon, lat = self.center
             if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):

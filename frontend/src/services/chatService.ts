@@ -124,7 +124,7 @@ export const chatService = {
         response = await apiPost('/api/search/query', request, {
           // Agent search may spend up to 60 seconds in model stages after retrieval.
           // Keep the client from aborting valid backend work at the global 30 second limit.
-          config: { signal, timeout: 120_000 },
+          config: { signal, timeout: 240_000 },
         });
       } catch (error) {
         if (latestResponse?.publication_state === 'tool_execution_required') {

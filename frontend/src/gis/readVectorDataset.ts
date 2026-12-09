@@ -1,4 +1,5 @@
 import * as shapefile from 'shapefile';
+import proj4 from 'proj4';
 import { GisExecutionError } from './contracts';
 import { resolveVectorDataset } from './fileReferenceStore';
 
@@ -6,6 +7,107 @@ export interface ParsedVectorDataset {
   name: string;
   features: Array<Record<string, unknown>>;
 }
+
+type CoordConverter = (coord: [number, number]) => [number, number];
+
+const isGeographicWkt = (wkt: string): boolean => {
+  const trimmed = wkt.trim().toUpperCase();
+  return trimmed.startsWith('GEOGCS[') || trimmed.startsWith('GEOGCRS[');
+};
+
+const assertValidLonLat = (lon: number, lat: number, contextHint: string): void => {
+  if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
+    throw new GisExecutionError('INVALID_GEOMETRY', `${contextHint}：坐标包含无效数值 (NaN/Infinity)`);
+  }
+  if (Math.abs(lon) > 180 || Math.abs(lat) > 90) {
+    throw new GisExecutionError(
+      'INVALID_GEOMETRY',
+      `${contextHint}：经纬度超出有效范围 [-180..180, -90..90]（实际 [${lon}, ${lat}]），请检查 .prj 投影定义或带号是否匹配`,
+    );
+  }
+};
+
+const buildProj4Converter = (prjWkt: string | null | undefined): CoordConverter | null => {
+  const trimmed = (prjWkt || '').trim();
+  if (!trimmed || isGeographicWkt(trimmed)) {
+    return null;
+  }
+  const candidates = [
+    trimmed,
+    trimmed.replace(/PROJECTION\["Gauss_Kruger"\]/gi, 'PROJECTION["Transverse_Mercator"]'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      const converter = proj4(candidate, 'EPSG:4326');
+      return (coord: [number, number]) => {
+        if (!Number.isFinite(coord[0]) || !Number.isFinite(coord[1])) {
+          throw new GisExecutionError('INVALID_GEOMETRY', '输入矢量坐标包含非有限数值');
+        }
+        let result: [number, number];
+        try {
+          result = converter.forward(coord) as [number, number];
+        } catch (err) {
+          throw new GisExecutionError(
+            'INVALID_GEOMETRY',
+            `坐标重投影失败: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        const [lon, lat] = result;
+        assertValidLonLat(lon, lat, '坐标重投影越界');
+        return [lon, lat];
+      };
+    } catch (err) {
+      if (err instanceof GisExecutionError) throw err;
+      continue;
+    }
+  }
+  throw new GisExecutionError(
+    'UNSUPPORTED_CRS',
+    '无法解析该 Shapefile 的 .prj 投影坐标系定义，请先转换为标准 WGS84 / CGCS2000 坐标系后重新上传',
+  );
+};
+
+const transformCoords = (coords: unknown, convert: CoordConverter | null): unknown => {
+  if (!Array.isArray(coords)) return coords;
+  if (coords.length >= 2 && typeof coords[0] === 'number' && typeof coords[1] === 'number') {
+    if (convert) {
+      const [lon, lat] = convert([coords[0], coords[1]]);
+      return coords.length > 2 ? [lon, lat, ...coords.slice(2)] : [lon, lat];
+    }
+    assertValidLonLat(coords[0], coords[1], '矢量坐标校验失败（如为投影坐标请附带有效 .prj 文件）');
+    return coords;
+  }
+  return coords.map((item) => transformCoords(item, convert));
+};
+
+const reprojectGeometryWithConverter = (
+  geometry: Record<string, unknown>,
+  convert: CoordConverter | null,
+): Record<string, unknown> => {
+  if (geometry.type === 'GeometryCollection' && Array.isArray(geometry.geometries)) {
+    return {
+      ...geometry,
+      geometries: geometry.geometries.map((child) =>
+        child && typeof child === 'object'
+          ? reprojectGeometryWithConverter(child as Record<string, unknown>, convert)
+          : child,
+      ),
+    };
+  }
+  if (!Array.isArray(geometry.coordinates)) return geometry;
+  return {
+    ...geometry,
+    coordinates: transformCoords(geometry.coordinates, convert),
+  };
+};
+
+export const reprojectGeoJsonGeometry = (
+  geometry: Record<string, unknown>,
+  prjWkt: string | null | undefined,
+): Record<string, unknown> => {
+  const convert = buildProj4Converter(prjWkt);
+  return reprojectGeometryWithConverter(geometry, convert);
+};
 
 export const readVectorDataset = async (fileRef: string): Promise<ParsedVectorDataset> => {
   const dataset = resolveVectorDataset(fileRef);
@@ -25,12 +127,20 @@ export const readVectorDataset = async (fileRef: string): Promise<ParsedVectorDa
     return { name: dataset.name, features };
   }
 
+  const prjWkt = dataset.prj ? await dataset.prj.text() : null;
+  const convert = buildProj4Converter(prjWkt);
   const source = await shapefile.open(await dataset.shp.arrayBuffer(), await dataset.dbf.arrayBuffer(), { encoding: 'utf-8' });
   const features: Array<Record<string, unknown>> = [];
   while (true) {
     const result = await source.read();
     if (!result || result.done) break;
-    if (result.value?.type === 'Feature' && result.value.geometry) features.push(result.value as Record<string, unknown>);
+    if (result.value?.type === 'Feature' && result.value.geometry) {
+      const feature = result.value as Record<string, unknown>;
+      features.push({
+        ...feature,
+        geometry: reprojectGeometryWithConverter(feature.geometry as Record<string, unknown>, convert),
+      });
+    }
   }
   if (!features.length) throw new GisExecutionError('EMPTY_VECTOR_DATASET', '矢量数据集没有可显示要素');
   return { name: dataset.name, features };

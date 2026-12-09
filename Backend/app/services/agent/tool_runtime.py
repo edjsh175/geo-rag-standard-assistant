@@ -533,12 +533,16 @@ class ToolRuntime:
                     right=right_operand,
                     operation=operation,
                 )
-                if isinstance(result, Mapping) and isinstance(result.get("geometry"), Mapping):
+                if isinstance(result, Mapping):
                     result = dict(result)
-                    result["geometry_ref"] = self.geometry_store.put(
-                        result["geometry"],
-                        label=f"overlay:{operation}",
-                    )
+                    inferred_label = self._infer_overlay_constraint_label(call.arguments.get("right"))
+                    if inferred_label and not result.get("constraint_label"):
+                        result["constraint_label"] = inferred_label
+                    if isinstance(result.get("geometry"), Mapping):
+                        result["geometry_ref"] = self.geometry_store.put(
+                            result["geometry"],
+                            label=inferred_label or f"overlay:{operation}",
+                        )
             else:
                 distance_m = float(call.arguments["distance_m"])
                 source_evidence_id = call.arguments.get("source_evidence_id")
@@ -626,6 +630,42 @@ class ToolRuntime:
                             arguments=dict(call.arguments),
                         )
 
+                half_width_m = float(call.arguments.get("half_width_m") or 0.0)
+                boundary_basis = call.arguments.get("boundary_basis")
+                if self.require_buffer_evidence and half_width_m > 0:
+                    authoritative_half_width = self._resolve_authoritative_half_width(call.arguments)
+                    if authoritative_half_width is None or abs(authoritative_half_width - half_width_m) > 0.5:
+                        err_payload = {
+                            "error": (
+                                f"half_width_m={half_width_m} is not grounded in authoritative feature metadata "
+                                "under compliance_mode"
+                            ),
+                            "error_code": "HALF_WIDTH_NOT_GROUNDED",
+                            "distance_m": distance_m,
+                            "half_width_m": half_width_m,
+                            "authoritative_half_width_m": authoritative_half_width,
+                            "constraint_subject": effective_subject,
+                        }
+                        err_payload["evidence_id"] = self._record_buffer_guardrail_rejection(
+                            turn_id=turn_id,
+                            call=call,
+                            error_code="HALF_WIDTH_NOT_GROUNDED",
+                            payload=err_payload,
+                        )
+                        return ToolObservation(
+                            tool_call_id=call.tool_call_id,
+                            tool_name=call.name,
+                            status="failed",
+                            payload=err_payload,
+                            arguments=dict(call.arguments),
+                        )
+
+                extra_buffer_kwargs: dict[str, Any] = {}
+                if half_width_m > 0:
+                    extra_buffer_kwargs["half_width_m"] = half_width_m
+                if isinstance(boundary_basis, str) and boundary_basis.strip():
+                    extra_buffer_kwargs["boundary_basis"] = boundary_basis.strip()
+
                 if call.arguments.get("geometry_refs") is not None:
                     resolved_geoms = [
                         self._resolve_geometry_ref(str(ref))
@@ -634,17 +674,20 @@ class ToolRuntime:
                     buffer_output = await self.spatial_service.create_buffer(
                         geometries=resolved_geoms,
                         distance_m=distance_m,
+                        **extra_buffer_kwargs,
                     )
                 elif call.arguments.get("geometry_ref") is not None:
                     resolved_geom = self._resolve_geometry_ref(str(call.arguments["geometry_ref"]))
                     buffer_output = await self.spatial_service.create_buffer(
                         geometry=resolved_geom,
                         distance_m=distance_m,
+                        **extra_buffer_kwargs,
                     )
                 elif call.arguments.get("geometry") is not None:
                     buffer_output = await self.spatial_service.create_buffer(
                         geometry=call.arguments["geometry"],
                         distance_m=distance_m,
+                        **extra_buffer_kwargs,
                     )
                 else:
                     buffer_output = await self.spatial_service.create_buffer(
@@ -665,12 +708,26 @@ class ToolRuntime:
                         "operation": "buffer",
                         "geometry": buffer_output,
                         "distance_m": distance_m,
+                        "half_width_m": 0.0,
+                        "effective_distance_m": distance_m,
+                        "boundary_basis": "input_geometry_boundary",
                     }
 
                 if isinstance(result.get("geometry"), Mapping):
+                    buffer_label = (
+                        f"{effective_subject} {int(distance_m) if float(distance_m).is_integer() else distance_m}m 管控带"
+                        if effective_subject
+                        else f"管控带 ({int(distance_m) if float(distance_m).is_integer() else distance_m}m)"
+                    )
                     result["geometry_ref"] = self.geometry_store.put(
                         result["geometry"],
-                        label="buffer",
+                        label=buffer_label,
+                        metadata={
+                            "category": "buffer_zone",
+                            "name": buffer_label,
+                            "distance_m": distance_m,
+                            **({"constraint_subject": effective_subject} if effective_subject else {}),
+                        },
                     )
 
                 if source_item is not None:
@@ -730,6 +787,57 @@ class ToolRuntime:
             },
         )
         return evidence.evidence_id
+
+    def _resolve_authoritative_half_width(self, arguments: Mapping[str, Any]) -> float | None:
+        candidate_refs: list[str] = []
+        if isinstance(arguments.get("geometry_ref"), str) and arguments["geometry_ref"].strip():
+            candidate_refs.append(arguments["geometry_ref"].strip())
+        elif isinstance(arguments.get("geometry_refs"), list):
+            for ref in arguments["geometry_refs"]:
+                if isinstance(ref, str) and ref.strip():
+                    candidate_refs.append(ref.strip())
+        for ref in candidate_refs:
+            if ref in self.geometry_store:
+                meta = self.geometry_store.get_metadata(ref)
+                raw = meta.get("half_width_m")
+                if raw is not None:
+                    try:
+                        val = float(raw)
+                        if val >= 0:
+                            return val
+                    except (TypeError, ValueError):
+                        continue
+                road_width = meta.get("road_width_m")
+                if road_width is not None:
+                    try:
+                        val = float(road_width) / 2.0
+                        if val >= 0:
+                            return val
+                    except (TypeError, ValueError):
+                        continue
+        return None
+
+    def _infer_overlay_constraint_label(self, operand: Any) -> str | None:
+        if not isinstance(operand, Mapping):
+            return None
+        geom_ref = operand.get("geometry_ref")
+        if isinstance(geom_ref, str) and geom_ref.strip() and geom_ref.strip() in self.geometry_store:
+            ref = geom_ref.strip()
+            meta = self.geometry_store.get_metadata(ref)
+            name = str(meta.get("name") or "").strip()
+            category = str(meta.get("category") or "").strip()
+            if name:
+                return name
+            if category == "ecological_redline":
+                return "生态保护红线"
+            if category:
+                return category
+        region = operand.get("region")
+        if isinstance(region, Mapping):
+            rname = str(region.get("region_name") or "").strip()
+            if rname:
+                return rname
+        return None
 
     def _infer_buffer_subject(self, arguments: Mapping[str, Any]) -> str | None:
         # Authoritative PostGIS metadata stored on geometry_ref MUST take
