@@ -344,10 +344,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!bootBaseReady || bootError || bootStage !== 'loading') return;
+    if (!bootBaseReady || bootError || bootStage !== 'loading' || map.mapReady[map.viewMode]) return;
     setBootStatus(map.viewMode === '3D' ? '正在准备三维地图视图' : '正在准备二维地图视图');
     setBootDetail('正在完成首屏地图初始化，请稍候。');
-  }, [bootBaseReady, bootError, bootStage, map.viewMode]);
+  }, [bootBaseReady, bootError, bootStage, map.mapReady, map.viewMode]);
 
   const showBootOverlay = !!bootError || bootStage !== 'done';
   const uiVisible = bootStage === 'entering' || bootStage === 'done';

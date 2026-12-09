@@ -25,6 +25,7 @@ export interface ProjectComplianceReviewInput {
 
 const RULE_TOOLS = new Set([
   'retrieve_kb',
+  'reuse_evidence',
   'list_applicable_standards',
   'search_documents',
   'get_document',
@@ -58,7 +59,25 @@ const COMPLIANCE_SIGNAL_TOOLS = new Set([
 ]);
 
 const STANDARD_CODE_REGEX = /(?:GB|DB\d+|CJJ|JTG|SL|TD|HJ|DL)(?:\/T)?\s*[\d.-]+(?:-\d{4})?/i;
-const DISTANCE_METERS_REGEX = /(\d+(?:\.\d+)?)\s*(?:米|m\b)/i;
+const DISTANCE_METERS_REGEX = /(\d+(?:\.\d+)?)\s*(?:米|m\b)/gi;
+
+const extractPreferredDistanceMeters = (
+  excerpt: string,
+  bufferDistancesM: number[],
+  fallbackBufferDistanceM?: number,
+): number | undefined => {
+  const matches = Array.from(excerpt.matchAll(DISTANCE_METERS_REGEX))
+    .map((m) => Number(m[1]))
+    .filter((v) => Number.isFinite(v) && v > 0);
+  if (matches.length > 0) {
+    const matchedActive = bufferDistancesM.find((d) => matches.some((m) => Math.abs(m - d) < 1e-6));
+    if (matchedActive !== undefined) {
+      return matchedActive;
+    }
+    return matches[0];
+  }
+  return fallbackBufferDistanceM;
+};
 
 const asRecord = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === 'object' && !Array.isArray(value)
@@ -405,7 +424,8 @@ const extractRules = (
   citations: Citation[],
   activeRegionName?: string | null,
   bufferDistanceM?: number,
-  sourceEvidenceId?: string
+  sourceEvidenceId?: string,
+  bufferDistancesM: number[] = []
 ): ComplianceRuleEvidence[] => {
   const rules: ComplianceRuleEvidence[] = [];
   const seenKeys = new Set<string>();
@@ -414,8 +434,7 @@ const extractRules = (
     const title = (citation.title || '未命名规范条文').trim();
     const excerpt = (citation.excerpt || '').trim();
     const codeMatch = `${title} ${excerpt}`.match(STANDARD_CODE_REGEX);
-    const distMatch = excerpt.match(DISTANCE_METERS_REGEX);
-    const paramMeters = distMatch ? Number(distMatch[1]) : bufferDistanceM;
+    const paramMeters = extractPreferredDistanceMeters(excerpt, bufferDistancesM, bufferDistanceM);
     const key = citation.document_id || `${title}:${index}`;
     if (seenKeys.has(key)) return;
     seenKeys.add(key);
@@ -646,7 +665,14 @@ export function projectComplianceReview({
     bufferDistanceM,
     bufferDistancesM
   );
-  const rules = extractRules(tools, citations, activeRegionName, bufferDistanceM, sourceEvidenceId);
+  const rules = extractRules(
+    tools,
+    citations,
+    activeRegionName,
+    bufferDistanceM,
+    sourceEvidenceId,
+    bufferDistancesM
+  );
   const layers = extractLayers(tools, userLayers);
 
   const hasActivity =

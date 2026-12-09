@@ -352,6 +352,12 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
     if (!map) return;
 
     map.updateSize();
+    const currentZoom = map.getView().getZoom();
+    const isAtOverviewZoom = currentZoom == null || currentZoom <= OVERVIEW_ZOOM_THRESHOLD;
+    if (!isAtOverviewZoom) {
+      // 用户或 Agent 已聚焦到局部地块/区域时，展开或收起侧边面板不应把视角重置回全国总览
+      return;
+    }
     const region = useMapStore.getState().activeRegion;
     if (region) {
       syncHighlight(region.adcode, true);
@@ -420,12 +426,14 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
     });
     cartoDarkLayer.setProperties({ gisLayerRef: 'base:vector-dark', gisLayerName: '矢量底图（深色）', gisLayerKind: 'base' });
 
-    // 天地图中文注记（仅在矢量底图使用 tianditu 时启用）
+    // 天地图中文注记（仅在矢量底图使用 tianditu 时才挂载瓦片源，避免无 token 时触发 /tianditu 500）
     const tdtCvaLayer = new TileLayer({
       className: 'ol-layer geoai-tdt-labels',
-      source: new XYZ({
-        url: getTiandituTileUrl('cva_w', TDT_TK),
-      }),
+      source: tdtLabelsEnabledRef.current
+        ? new XYZ({
+            url: getTiandituTileUrl('cva_w', TDT_TK),
+          })
+        : undefined,
       preload: 4,
       visible: !layers.wms && tdtLabelsEnabledRef.current,
     });
@@ -536,6 +544,18 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
     });
 
     mapRef.current = map;
+    const syncLiveViewState = () => {
+      if (!visibleRef.current) return;
+      const view = map.getView();
+      const center3857 = view.getCenter();
+      const zoom = view.getZoom();
+      if (!center3857 || zoom == null || !Number.isFinite(zoom)) return;
+      const [lon, lat] = toLonLat(center3857);
+      if (Number.isFinite(lon) && Number.isFinite(lat)) {
+        setViewState({ center: [lon, lat], zoom });
+      }
+    };
+    const moveEndKey = map.on('moveend', syncLiveViewState);
     const gisRuntime = createBrowserGisRuntime(
       map,
       () => getFitPadding(map),
@@ -700,12 +720,13 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
         unByKey(tdtCvaListenerKey);
         tdtCvaListenerKey = null;
       }
+      unByKey(moveEndKey);
       unregisterGisRuntime();
       gisRuntime.dispose();
       viewport.removeEventListener('pointerleave', handlePointerLeave);
       map.setTarget(undefined);
     };
-  }, [loadProvincesData, flyToFeature, flyToOverview, notifyReady, onAgentLayerVisibilityChange, setActiveRegion, syncHighlight]);
+  }, [loadProvincesData, flyToFeature, flyToOverview, notifyReady, onAgentLayerVisibilityChange, setActiveRegion, setViewState, syncHighlight]);
 
   // ==================== 图层可见性 ====================
   useEffect(() => {

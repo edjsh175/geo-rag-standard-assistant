@@ -92,6 +92,10 @@ const EXPLICIT_PREFIX_RULES: Array<{ role: ComplianceLayerRole; pattern: RegExp 
   { role: 'buffer_zone', pattern: /^\[(?:安全)?(?:退距)?管控带\]|^\[退距\]/i },
   { role: 'site', pattern: /^\[待审地块\]/i },
   { role: 'site', pattern: /^(?:site|parcel)(?:[_\s-].*)?\.(?:geojson|json|shp|zip)$/i },
+  {
+    role: 'site',
+    pattern: /^(?!.*(?:压占|冲突|违规|净用地|净地|管控带|缓冲|退距|overlap|intersection|buffer|setback|usable|difference)).*(?:拟建(?:用地|地块|项目)|待审(?:用地|地块))/i,
+  },
 ];
 
 const OVERLAP_PATTERNS = [

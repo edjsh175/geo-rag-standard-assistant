@@ -1,11 +1,11 @@
-export type VectorBasemapProvider = 'tianditu' | 'carto' | 'osm';
+export type VectorBasemapProvider = 'tianditu' | 'osm' | 'esri';
 export type SatelliteBasemapProvider = 'tianditu' | 'esri';
 export type TiandituLayerType = 'vec_w' | 'cva_w' | 'img_w';
 
 export const VECTOR_BASEMAP_CHAIN: readonly VectorBasemapProvider[] = [
   'tianditu',
-  'carto',
   'osm',
+  'esri',
 ];
 
 export const SATELLITE_BASEMAP_CHAIN: readonly SatelliteBasemapProvider[] = [
@@ -47,10 +47,10 @@ export function getVectorBasemapUrl(
   switch (provider) {
     case 'tianditu':
       return getTiandituTileUrl('vec_w', tk);
-    case 'carto':
-      return 'https://{a-c}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png';
     case 'osm':
       return 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+    case 'esri':
+      return 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}';
   }
 }
 

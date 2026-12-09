@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { motion } from 'motion/react';
 import { Bot, Send, Mic, X, FileText, Paperclip, ShieldCheck, AlertCircle } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { sanitizeClauseSummary } from './compliance/projectComplianceReview';
 import { glassLightStyle } from '../lib/glass';
 import { ChatMessage as ChatMessageType, Citation, Document } from '../types';
 import type { AvailableVectorFile } from '../gis/contracts';
@@ -362,7 +363,7 @@ const Chat: React.FC<ChatProps> = ({
         </div>
 
         {/* Quick Tags */}
-        <div className="mt-3 flex gap-2 overflow-x-auto no-scrollbar">
+        <div className="mt-3 flex flex-wrap gap-1.5">
           {displayQuickTags.map(tag => (
             <button
               type="button"
@@ -465,7 +466,7 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, onCitationClick, pro
                   {citation.title}
                 </h4>
                 <p className="text-xs line-clamp-2 text-on-background/55 leading-relaxed">
-                  {citation.excerpt}
+                  {sanitizeClauseSummary(citation.excerpt)}
                 </p>
               </div>
             ))}

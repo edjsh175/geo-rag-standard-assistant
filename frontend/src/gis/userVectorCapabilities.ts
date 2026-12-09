@@ -142,11 +142,40 @@ export const createUserVectorCapabilities = (
         map.getView().fit(extent, {
           duration: 500,
           padding: getFitPadding(),
-          maxZoom: 14,
+          maxZoom: 16,
           callback: (completed) => completed ? resolve() : reject(new GisExecutionError('OPERATION_CANCELLED', '地图视图操作未完成')),
         });
       });
       return { layer_ref: input.layer_ref, feature_count: record.feature_count };
+    },
+    async fitLayers(layerRefs: string[]) {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      let matched = 0;
+      for (const layerRef of layerRefs) {
+        const record = records.get(layerRef);
+        const extent = record?.layer.getSource()?.getExtent();
+        if (!extent || !extent.every(Number.isFinite)) continue;
+        minX = Math.min(minX, extent[0]);
+        minY = Math.min(minY, extent[1]);
+        maxX = Math.max(maxX, extent[2]);
+        maxY = Math.max(maxY, extent[3]);
+        matched += 1;
+      }
+      if (matched === 0 || ![minX, minY, maxX, maxY].every(Number.isFinite)) {
+        return { fitted: false };
+      }
+      await new Promise<void>((resolve) => {
+        map.getView().fit([minX, minY, maxX, maxY], {
+          duration: 500,
+          padding: getFitPadding(),
+          maxZoom: 16,
+          callback: () => resolve(),
+        });
+      });
+      return { fitted: true, layer_count: matched };
     },
     dispose() {
       for (const record of records.values()) map.removeLayer(record.layer);

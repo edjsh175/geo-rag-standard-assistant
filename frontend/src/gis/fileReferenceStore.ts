@@ -96,6 +96,15 @@ const fromZip = async (file: BrowserFile): Promise<BrowserFile[]> => {
   }));
 };
 
+const removeDuplicateByNameAndFormat = (name: string, format: AvailableVectorFile['format']) => {
+  const normalizedName = name.trim().toLowerCase();
+  for (const [ref, existing] of records.entries()) {
+    if (existing.format === format && existing.name.trim().toLowerCase() === normalizedName) {
+      records.delete(ref);
+    }
+  }
+};
+
 export const registerVectorDataset = async (input: FileList | File[]): Promise<AvailableVectorFile> => {
   let files: BrowserFile[] = Array.from(input);
   if (files.length === 1 && splitName(files[0].name).ext === 'zip') {
@@ -104,6 +113,7 @@ export const registerVectorDataset = async (input: FileList | File[]): Promise<A
   if (files.length === 1 && ['geojson', 'json'].includes(splitName(files[0].name).ext)) {
     validateGeoJsonText(await files[0].text());
     const { base } = splitName(files[0].name);
+    removeDuplicateByNameAndFormat(base, 'geojson');
     const record: DatasetRecord = {
       file_ref: `vf_${crypto.randomUUID()}`,
       name: base,
@@ -121,6 +131,7 @@ export const registerVectorDataset = async (input: FileList | File[]): Promise<A
   if (!shp || !dbf || indexed.some((item) => item.base.toLowerCase() !== shp.base.toLowerCase())) {
     throw new GisExecutionError('INVALID_ARGUMENT', 'Shapefile 需要同名 .shp 与 .dbf，可附带 .shx/.prj，或选择单个 ZIP');
   }
+  removeDuplicateByNameAndFormat(shp.base, 'shapefile');
   const record: DatasetRecord = {
     file_ref: `vf_${crypto.randomUUID()}`,
     name: shp.base,

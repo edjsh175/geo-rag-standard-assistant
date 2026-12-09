@@ -13,7 +13,7 @@ import {
 
 describe('basemapFallback', () => {
   test('exports expected provider fallback chains', () => {
-    assert.deepEqual(VECTOR_BASEMAP_CHAIN, ['tianditu', 'carto', 'osm']);
+    assert.deepEqual(VECTOR_BASEMAP_CHAIN, ['tianditu', 'osm', 'esri']);
     assert.deepEqual(SATELLITE_BASEMAP_CHAIN, ['tianditu', 'esri']);
   });
 
@@ -36,12 +36,12 @@ describe('basemapFallback', () => {
       '/tianditu/DataServer?T=vec_w&x={x}&y={y}&l={z}&tk=demo-tk',
     );
     assert.equal(
-      getVectorBasemapUrl('carto'),
-      'https://{a-c}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png',
-    );
-    assert.equal(
       getVectorBasemapUrl('osm'),
       'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    );
+    assert.equal(
+      getVectorBasemapUrl('esri'),
+      'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
     );
 
     assert.equal(
@@ -54,18 +54,17 @@ describe('basemapFallback', () => {
     );
 
     assert.equal(requiresCrossOriginAnonymous('tianditu'), false);
-    assert.equal(requiresCrossOriginAnonymous('carto'), true);
     assert.equal(requiresCrossOriginAnonymous('osm'), true);
     assert.equal(requiresCrossOriginAnonymous('esri'), true);
   });
 
-  test('starts immediately at carto / esri when TDT_TK is missing', () => {
+  test('starts immediately at osm / esri when TDT_TK is missing', () => {
     const controller = createBasemapFallbackController({
       hasTiandituToken: false,
       errorThreshold: 3,
     });
 
-    assert.equal(controller.getVectorProvider(), 'carto');
+    assert.equal(controller.getVectorProvider(), 'osm');
     assert.equal(controller.getSatelliteProvider(), 'esri');
 
     // Satellite is already at terminal provider esri and stays stable.
@@ -74,23 +73,23 @@ describe('basemapFallback', () => {
       provider: 'esri',
     });
 
-    // Vector advances from carto -> osm once threshold is reached.
+    // Vector advances from osm -> esri once threshold is reached.
     assert.deepEqual(controller.recordVectorError(), {
       changed: false,
-      provider: 'carto',
+      provider: 'osm',
     });
     assert.deepEqual(controller.recordVectorError(), {
       changed: false,
-      provider: 'carto',
+      provider: 'osm',
     });
     assert.deepEqual(controller.recordVectorError(), {
       changed: true,
-      provider: 'osm',
+      provider: 'esri',
     });
-    assert.equal(controller.getVectorProvider(), 'osm');
+    assert.equal(controller.getVectorProvider(), 'esri');
   });
 
-  test('advances vector chain tianditu -> carto -> osm at errorThreshold and stays stable at terminal provider', () => {
+  test('advances vector chain tianditu -> osm -> esri at errorThreshold and stays stable at terminal provider', () => {
     const controller = createBasemapFallbackController({
       hasTiandituToken: true,
       errorThreshold: 3,
@@ -107,22 +106,6 @@ describe('basemapFallback', () => {
       changed: false,
       provider: 'tianditu',
     });
-    // Threshold reached -> carto
-    assert.deepEqual(controller.recordVectorError(), {
-      changed: true,
-      provider: 'carto',
-    });
-    assert.equal(controller.getVectorProvider(), 'carto');
-
-    // Below threshold on carto
-    assert.deepEqual(controller.recordVectorError(), {
-      changed: false,
-      provider: 'carto',
-    });
-    assert.deepEqual(controller.recordVectorError(), {
-      changed: false,
-      provider: 'carto',
-    });
     // Threshold reached -> osm
     assert.deepEqual(controller.recordVectorError(), {
       changed: true,
@@ -130,14 +113,30 @@ describe('basemapFallback', () => {
     });
     assert.equal(controller.getVectorProvider(), 'osm');
 
+    // Below threshold on osm
+    assert.deepEqual(controller.recordVectorError(), {
+      changed: false,
+      provider: 'osm',
+    });
+    assert.deepEqual(controller.recordVectorError(), {
+      changed: false,
+      provider: 'osm',
+    });
+    // Threshold reached -> esri
+    assert.deepEqual(controller.recordVectorError(), {
+      changed: true,
+      provider: 'esri',
+    });
+    assert.equal(controller.getVectorProvider(), 'esri');
+
     // Terminal provider stability (no-op, no wrap-around)
     for (let i = 0; i < 6; i += 1) {
       assert.deepEqual(controller.recordVectorError(), {
         changed: false,
-        provider: 'osm',
+        provider: 'esri',
       });
     }
-    assert.equal(controller.getVectorProvider(), 'osm');
+    assert.equal(controller.getVectorProvider(), 'esri');
   });
 
   test('advances satellite chain tianditu -> esri at errorThreshold and stays stable at terminal provider', () => {

@@ -78,9 +78,13 @@ export const createFrontendExecutor = ({
                   style: item.style ? (item.style as never) : undefined,
                 }),
               );
+              const layerRefs = rendered.map((l) => l.layer_ref);
+              if (payload.fit !== false && typeof capabilities.fitLayers === 'function') {
+                await capabilities.fitLayers(layerRefs).catch(() => undefined);
+              }
               return {
                 layers: rendered,
-                layer_refs: rendered.map((l) => l.layer_ref),
+                layer_refs: layerRefs,
                 layer_count: rendered.length,
                 layer_ref: rendered[rendered.length - 1]?.layer_ref,
                 name: rendered.map((l) => l.name).join('、'),
@@ -88,7 +92,11 @@ export const createFrontendExecutor = ({
             }
             if (!payload.geojson) throw new GisExecutionError('INVALID_TOOL_CALL', '缺少 geojson');
             if (typeof payload.geojson !== 'object') throw new GisExecutionError('INVALID_TOOL_CALL', 'geojson 类型无效');
-            return capabilities.renderGeojsonLayer({ geojson: payload.geojson as any, name: typeof payload.name === 'string' ? payload.name : undefined, style: payload.style ? payload.style as never : undefined });
+            const singleRendered = capabilities.renderGeojsonLayer({ geojson: payload.geojson as any, name: typeof payload.name === 'string' ? payload.name : undefined, style: payload.style ? payload.style as never : undefined });
+            if (payload.fit !== false && typeof capabilities.fitLayers === 'function') {
+              await capabilities.fitLayers([singleRendered.layer_ref]).catch(() => undefined);
+            }
+            return singleRendered;
           }
           case 'set_layer_visibility':
           {

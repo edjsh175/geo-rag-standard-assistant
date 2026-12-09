@@ -139,7 +139,12 @@ export const SessionManager: React.FC<SessionManagerProps> = ({
               <button
                 type="button"
                 disabled={disabled || Boolean(busyId)}
-                onClick={() => void run('create', onCreate)}
+                onClick={() =>
+                  void run('create', async () => {
+                    await onCreate();
+                    setOpen(false);
+                  })
+                }
                 className="flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-medium transition-colors bg-primary-container text-on-primary-fixed hover:brightness-105 disabled:opacity-40 cursor-pointer"
                 title="新建会话"
               >
@@ -220,7 +225,12 @@ export const SessionManager: React.FC<SessionManagerProps> = ({
                   <button
                     type="button"
                     disabled={disabled || Boolean(busyId)}
-                    onClick={() => void run('create', onCreate)}
+                    onClick={() =>
+                  void run('create', async () => {
+                    await onCreate();
+                    setOpen(false);
+                  })
+                }
                     className="mt-4 flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium bg-primary-container/12 hover:bg-primary-container/20 text-primary-container border border-primary-container/30 transition-colors cursor-pointer"
                   >
                     <Plus className="w-4 h-4" strokeWidth={1.5} />
