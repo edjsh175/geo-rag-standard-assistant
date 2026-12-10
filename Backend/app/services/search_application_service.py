@@ -85,7 +85,7 @@ class SearchApplicationService:
             return context
 
         detail = None
-        if target_id.isdigit():
+        if target_id.isdigit() or target_id.startswith("std:"):
             detail = await self.asset_service.get_document_detail_payload(target_id)
             if detail is not None:
                 detail = await self.contract_service.apply_document_overrides(target_id, detail)
