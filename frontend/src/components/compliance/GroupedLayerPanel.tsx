@@ -1,6 +1,6 @@
 import React from 'react';
 import { motion } from 'motion/react';
-import { Layers, Crosshair } from 'lucide-react';
+import { Layers, Crosshair, Trash2 } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { glassLightStyle } from '../../lib/glass';
 import type { UserVectorLayerState } from '../../gis/contracts';
@@ -19,6 +19,7 @@ export interface GroupedLayerPanelProps {
   onToggleBaseLayer: (layer: 'admin' | 'wms') => void;
   onToggleUserLayer: (layerRef: string, visible: boolean) => void | Promise<void>;
   onFitUserLayer?: (layerRef: string) => void | Promise<void>;
+  onClearUserLayers?: () => void;
   className?: string;
 }
 
@@ -49,6 +50,7 @@ export const GroupedLayerPanel: React.FC<GroupedLayerPanelProps> = ({
   onToggleBaseLayer,
   onToggleUserLayer,
   onFitUserLayer,
+  onClearUserLayers,
   className,
 }) => {
   const baselineVectorLayers: UserVectorLayerState[] = [];
@@ -129,9 +131,23 @@ export const GroupedLayerPanel: React.FC<GroupedLayerPanelProps> = ({
             合规图层控制
           </span>
         </div>
-        <span className="text-xs font-mono tabular-nums text-on-background/45">
-          {2 + userLayers.length} 层
-        </span>
+        <div className="flex items-center gap-2">
+          {userLayers.length > 0 && onClearUserLayers && (
+            <button
+              type="button"
+              onClick={onClearUserLayers}
+              aria-label="清空审查图层"
+              title="清空全部待审与审查结果图层"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] font-medium text-on-background/55 hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
+            >
+              <Trash2 className="w-3 h-3" strokeWidth={1.5} />
+              <span>清空</span>
+            </button>
+          )}
+          <span className="text-xs font-mono tabular-nums text-on-background/45">
+            {2 + userLayers.length} 层
+          </span>
+        </div>
       </div>
 
       {/* Group 1: 管控底图要素层 */}

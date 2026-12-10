@@ -201,6 +201,50 @@ export const createUserVectorCapabilities = (
       });
       return { fitted: true, layer_count: matched };
     },
+    exportGeoJson(layerRefs?: string[]): Record<string, unknown> {
+      const targetRecords =
+        layerRefs && layerRefs.length > 0
+          ? layerRefs
+              .map((ref) => records.get(ref))
+              .filter((rec): rec is RecordState => Boolean(rec))
+          : [...records.values()];
+      const projection = map.getView().getProjection();
+      const exportedFeatures: Array<Record<string, unknown>> = [];
+      for (const record of targetRecords) {
+        const role = classifyComplianceLayerRole(record.name);
+        for (const item of record.features) {
+          const geometry = item.feature.getGeometry();
+          if (!geometry) continue;
+          const props = Object.fromEntries(
+            Object.entries(item.feature.getProperties()).filter(
+              ([key]) => key !== 'geometry' && key !== 'gisFeatureRef',
+            ),
+          );
+          exportedFeatures.push({
+            type: 'Feature',
+            geometry: geojson.writeGeometryObject(geometry, {
+              featureProjection: projection,
+              dataProjection: 'EPSG:4326',
+            }),
+            properties: {
+              ...props,
+              _layer_name: record.name,
+              _layer_ref: record.layer_ref,
+              _compliance_role: role,
+            },
+          });
+        }
+      }
+      return {
+        type: 'FeatureCollection',
+        features: exportedFeatures,
+      };
+    },
+    clearAll() {
+      for (const record of records.values()) map.removeLayer(record.layer);
+      records.clear();
+      featureIndex.clear();
+    },
     dispose() {
       for (const record of records.values()) map.removeLayer(record.layer);
       records.clear();

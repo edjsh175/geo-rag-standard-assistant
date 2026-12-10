@@ -15,9 +15,13 @@ import {
   PanelRightClose,
   ArrowRight,
   Ruler,
+  FileDown,
+  MapPin,
 } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { glassLightStyle, glassStyle } from '../../lib/glass';
+import { exportBrowserUserLayersGeoJson } from '../../gis/browserBridge';
+import { buildComplianceReportMarkdown, downloadTextFile } from './exportComplianceReport';
 import { formatComplianceArea } from './projectComplianceReview';
 import type {
   ComplianceReviewPanelModel,
@@ -87,6 +91,33 @@ export const ComplianceResultPanel: React.FC<ComplianceResultPanelProps> = ({
 }) => {
   const verdictMeta = VERDICT_CONFIG[model.verdict];
   const VerdictIcon = verdictMeta.icon;
+
+  const exportableLayerRefs = model.layers
+    .map((item) => item.layerRef)
+    .filter((ref): ref is string => Boolean(ref));
+
+  const handleExportReport = () => {
+    const markdown = buildComplianceReportMarkdown(model);
+    const regionPart =
+      (model.activeRegionName || '').replace(/[^\u4e00-\u9fa5a-zA-Z0-9_-]/g, '') || '选址';
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadTextFile(markdown, `合规预审报告_${regionPart}_${stamp}.md`, 'text/markdown;charset=utf-8');
+  };
+
+  const handleExportGeoJson = () => {
+    if (exportableLayerRefs.length === 0) return;
+    const fc = exportBrowserUserLayersGeoJson(exportableLayerRefs);
+    const features = fc && Array.isArray((fc as { features?: unknown[] }).features)
+      ? (fc as { features: unknown[] }).features
+      : [];
+    if (features.length === 0) return;
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadTextFile(
+      JSON.stringify(fc, null, 2),
+      `合规审查成果图层_${stamp}.geojson`,
+      'application/geo+json;charset=utf-8',
+    );
+  };
 
   return (
     <aside
@@ -485,6 +516,34 @@ export const ComplianceResultPanel: React.FC<ComplianceResultPanelProps> = ({
           </>
         )}
       </div>
+
+      {/* Export Footer */}
+      {model.hasActivity && (
+        <div
+          className="px-4 py-3 shrink-0 glass-light border-t border-outline grid grid-cols-2 gap-2"
+          style={glassLightStyle}
+        >
+          <button
+            type="button"
+            onClick={handleExportReport}
+            aria-label="导出合规审查报告"
+            className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium bg-primary-container/12 hover:bg-primary-container/20 text-primary-container border border-primary-container/30 transition-colors cursor-pointer"
+          >
+            <FileDown className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} />
+            <span>导出预审报告</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleExportGeoJson}
+            disabled={exportableLayerRefs.length === 0}
+            aria-label="导出审查成果 GeoJSON"
+            className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium bg-on-background/5 hover:bg-on-background/10 text-on-background/80 border border-outline transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <MapPin className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} />
+            <span>导出 GeoJSON</span>
+          </button>
+        </div>
+      )}
     </aside>
   );
 };

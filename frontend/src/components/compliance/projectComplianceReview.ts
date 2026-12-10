@@ -22,6 +22,7 @@ export interface ProjectComplianceReviewInput {
   citations?: Citation[];
   userLayers?: UserVectorLayerState[];
   activeRegionName?: string | null;
+  layersCleared?: boolean;
 }
 
 const RULE_TOOLS = new Set([
@@ -698,6 +699,7 @@ export function projectComplianceReview({
   citations = [],
   userLayers = [],
   activeRegionName,
+  layersCleared = false,
 }: ProjectComplianceReviewInput): ComplianceReviewPanelModel {
   const tools = extractToolItems(turn);
   const steps = buildSteps(tools);
@@ -722,7 +724,7 @@ export function projectComplianceReview({
     sourceEvidenceId,
     bufferDistancesM
   );
-  const layers = extractLayers(tools, userLayers);
+  const layers = layersCleared && userLayers.length === 0 ? [] : extractLayers(tools, userLayers);
 
   const hasActivity =
     tools.some(

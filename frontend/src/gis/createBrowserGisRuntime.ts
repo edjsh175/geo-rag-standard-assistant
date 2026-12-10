@@ -20,6 +20,8 @@ export const createBrowserGisRuntime = (
   });
   return {
     ...executor,
+    exportGeoJson: capabilities.exportGeoJson,
+    clearUserLayers: capabilities.clearAll,
     dispose: capabilities.dispose,
   };
 };

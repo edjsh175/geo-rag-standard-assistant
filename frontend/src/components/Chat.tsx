@@ -24,6 +24,7 @@ export interface ChatProps {
   onInputChange: (value: string) => void;
   onCitationClick?: (documentId: string) => Promise<void>;
   onVectorFilesSelected?: (files: File[]) => Promise<string>;
+  onRemoveVectorFile?: (fileRef: string) => void;
   availableFiles?: AvailableVectorFile[];
   reviewerEnabled: boolean;
   onReviewerEnabledChange: (enabled: boolean) => void;
@@ -53,6 +54,7 @@ const Chat: React.FC<ChatProps> = ({
   onInputChange,
   onCitationClick,
   onVectorFilesSelected,
+  onRemoveVectorFile,
   availableFiles = [],
   reviewerEnabled,
   onReviewerEnabledChange,
@@ -264,6 +266,17 @@ const Chat: React.FC<ChatProps> = ({
                 <span className="rounded bg-primary-container/12 px-1 py-0.2 text-[10px] font-mono uppercase text-primary-container shrink-0">
                   {file.format === 'geojson' ? 'GeoJSON' : 'SHP'}
                 </span>
+                {onRemoveVectorFile && (
+                  <button
+                    type="button"
+                    aria-label={`移除文件 ${file.name}`}
+                    title={`移除 ${file.name}`}
+                    onClick={() => onRemoveVectorFile(file.file_ref)}
+                    className="ml-0.5 rounded p-0.5 text-on-background/45 hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer shrink-0"
+                  >
+                    <X className="w-3 h-3" strokeWidth={1.5} />
+                  </button>
+                )}
               </span>
             ))}
           </div>

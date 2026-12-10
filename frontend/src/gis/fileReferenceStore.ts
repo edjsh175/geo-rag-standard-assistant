@@ -120,7 +120,11 @@ const fromZip = async (file: BrowserFile): Promise<BrowserFile[]> => {
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
   const entries = Object.values(zip.files).filter((entry) => {
     if (entry.dir) return false;
-    const ext = splitName(entry.name).ext;
+    const baseName = entry.name.split('/').pop() ?? '';
+    if (!baseName || baseName.startsWith('.') || entry.name.includes('__MACOSX/')) return false;
+    const dotIdx = baseName.lastIndexOf('.');
+    if (dotIdx <= 0) return false;
+    const ext = baseName.slice(dotIdx + 1).toLowerCase();
     return ['shp', 'dbf', 'shx', 'prj'].includes(ext);
   });
   return Promise.all(entries.map(async (entry) => {
@@ -202,6 +206,14 @@ export const resolveVectorDataset = (fileRef: string): DatasetRecord['dataset'] 
   const record = records.get(fileRef);
   if (!record) throw new GisExecutionError('FILE_REF_EXPIRED', '文件引用不存在或已失效');
   return record.dataset;
+};
+
+export const hideVectorDataset = (fileRef: string): boolean => {
+  const record = records.get(fileRef);
+  if (!record) return false;
+  // Soft-hide from active UI list while keeping file_ref resolvable for in-flight Agent turns
+  record.superseded = true;
+  return true;
 };
 
 export const listVectorDatasets = (): AvailableVectorFile[] =>

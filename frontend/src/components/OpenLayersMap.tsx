@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useCallback } from 'react';
+import React, { useEffect, useRef, useCallback, useState } from 'react';
 import 'ol/ol.css';
 import Map from 'ol/Map';
 import View from 'ol/View';
@@ -9,14 +9,21 @@ import XYZ from 'ol/source/XYZ';
 import { unByKey } from 'ol/Observable';
 import type { EventsKey } from 'ol/events';
 import { fromLonLat, toLonLat, transformExtent } from 'ol/proj';
+import { getArea as getSphereArea, getLength as getSphereLength } from 'ol/sphere';
 import GeoJSON from 'ol/format/GeoJSON';
 import { Style, Stroke, Fill } from 'ol/style';
 import Feature from 'ol/Feature';
 import { easeOut } from 'ol/easing';
 import type MapBrowserEvent from 'ol/MapBrowserEvent';
+import { X } from 'lucide-react';
 import { loadProvinceCollection } from '../lib/bootstrap';
+import { glassLightStyle } from '../lib/glass';
 import { getMapFitPadding, type MapLayoutMode } from '../lib/mapViewport';
 import { useMapStore, INITIAL_VIEW, type ActiveRegion } from '../store/useMapStore';
+import {
+  classifyComplianceLayerRole,
+  COMPLIANCE_ROLE_META,
+} from '../gis/complianceLayerPresets';
 import {
   createBasemapFallbackController,
   getSatelliteBasemapUrl,
@@ -46,6 +53,8 @@ interface OpenLayersMapProps {
     admin: boolean;
     wms: boolean;
   };
+  userLayers?: Array<{ layer_ref: string; visible: boolean }>;
+  hideInspector?: boolean;
   onReady?: () => void;
   onAgentLayerVisibilityChange?: (layerRef: string, visible: boolean) => void;
 }
@@ -120,6 +129,39 @@ const SELECTED_STYLE = [
   })
 ];
 
+interface InspectedFeatureInfo {
+  layerRef: string;
+  layerName: string;
+  roleLabel: string;
+  accentHex: string;
+  geometryType: string;
+  measurementLabel?: string;
+  properties: Array<[string, string]>;
+}
+
+const formatFeatureMeasurement = (
+  geometry: Feature['getGeometry'] extends () => infer G ? G : never,
+  projection?: ReturnType<View['getProjection']>,
+): string | undefined => {
+  if (!geometry) return undefined;
+  const gType = geometry.getType();
+  const sphereOpts = projection ? { projection } : undefined;
+  if (gType === 'Polygon' || gType === 'MultiPolygon') {
+    const area = getSphereArea(geometry, sphereOpts);
+    if (!Number.isFinite(area) || area <= 0) return undefined;
+    if (area >= 10_000) {
+      return `${(area / 10_000).toFixed(2)} 公顷 (${Math.round(area).toLocaleString('zh-CN')} m²)`;
+    }
+    return `${area.toLocaleString('zh-CN', { maximumFractionDigits: 2 })} m²`;
+  }
+  if (gType === 'LineString' || gType === 'MultiLineString') {
+    const len = getSphereLength(geometry, sphereOpts);
+    if (!Number.isFinite(len) || len <= 0) return undefined;
+    return len >= 1000 ? `${(len / 1000).toFixed(2)} km` : `${len.toFixed(1)} m`;
+  }
+  return undefined;
+};
+
 const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
   visible,
   theme = 'dark',
@@ -127,6 +169,8 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
   viewportWidth = typeof window === 'undefined' ? 1920 : window.innerWidth,
   extraRightPadding = 0,
   layers,
+  userLayers,
+  hideInspector = false,
   onReady,
   onAgentLayerVisibilityChange,
 }) => {
@@ -145,6 +189,7 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
   const visibleRef = useRef(visible);
 
   // 交互状态
+  const [inspectedFeature, setInspectedFeature] = useState<InspectedFeatureInfo | null>(null);
   const hoveredFeatureRef = useRef<Feature | null>(null);
   const selectedFeatureRef = useRef<Feature | null>(null);
   // 防止 store 订阅与自身点击重复触发
@@ -610,20 +655,40 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
     const viewport = map.getViewport();
     viewport.addEventListener('pointerleave', handlePointerLeave);
 
-    // —————— Click → 写入全局 Store ——————
+    // —————— Click → 用户图层要素探查 或 行政区选中写入全局 Store ——————
     map.on('singleclick', (evt: MapBrowserEvent<PointerEvent>) => {
-      if (!provincesLayer.getVisible()) return;
-
       let clickedUserFeature = false;
       map.forEachFeatureAtPixel(
         evt.pixel,
-        () => {
+        (feature, layer) => {
+          if (clickedUserFeature) return true;
           clickedUserFeature = true;
+          const f = feature as Feature;
+          const layerRef = String(layer?.get('gisUserLayerRef') ?? '');
+          const layerName = String(layer?.get('gisUserLayerName') ?? layer?.get('gisLayerName') ?? '矢量要素');
+          const role = classifyComplianceLayerRole(layerName);
+          const roleMeta = COMPLIANCE_ROLE_META[role];
+          const geom = f.getGeometry();
+          const props = Object.entries(f.getProperties())
+            .filter(([k, v]) => k !== 'geometry' && k !== 'gisFeatureRef' && v != null && String(v).trim() !== '')
+            .slice(0, 8)
+            .map(([k, v]): [string, string] => [k, typeof v === 'object' ? JSON.stringify(v) : String(v)]);
+          setInspectedFeature({
+            layerRef,
+            layerName,
+            roleLabel: roleMeta.label,
+            accentHex: roleMeta.accentHex,
+            geometryType: geom?.getType() ?? 'Unknown',
+            measurementLabel: formatFeatureMeasurement(geom, map.getView().getProjection()),
+            properties: props,
+          });
           return true;
         },
-        { hitTolerance: 2, layerFilter: (l) => Boolean(l.get('gisUserLayerRef')) }
+        { hitTolerance: 4, layerFilter: (l) => Boolean(l.get('gisUserLayerRef')) }
       );
       if (clickedUserFeature) return;
+      setInspectedFeature(null);
+      if (!provincesLayer.getVisible()) return;
 
       let clicked = false;
 
@@ -742,11 +807,81 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
     }
   }, [layers, theme]);
 
+  // 清空图层、隐藏对应图层或打开知识库抽屉时自动关闭要素探查卡，防止僵尸残留
+  useEffect(() => {
+    if (!inspectedFeature) return;
+    if (hideInspector) {
+      setInspectedFeature(null);
+      return;
+    }
+    if (userLayers) {
+      const matched = userLayers.find((item) => item.layer_ref === inspectedFeature.layerRef);
+      if (!matched || !matched.visible) {
+        setInspectedFeature(null);
+      }
+    }
+  }, [hideInspector, inspectedFeature, userLayers]);
+
   return (
-    <div
-      ref={mapElement}
-      className={visible ? 'w-full h-full' : 'hidden'}
-    />
+    <div className={visible ? 'relative w-full h-full' : 'hidden'}>
+      <div ref={mapElement} className="w-full h-full" />
+      {visible && !hideInspector && inspectedFeature && (
+        <div
+          data-testid="map-feature-inspector"
+          className="glass-light absolute top-40 left-6 z-30 w-64 rounded-xl border border-outline p-3.5 shadow-lg pointer-events-auto"
+          style={glassLightStyle}
+        >
+          <div className="flex items-start justify-between gap-2 pb-2 border-b border-outline">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span
+                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                  style={{ backgroundColor: inspectedFeature.accentHex }}
+                />
+                <span className="text-xs font-medium text-on-background/60 truncate">
+                  {inspectedFeature.roleLabel}
+                </span>
+              </div>
+              <div className="text-xs font-semibold text-on-background mt-0.5 truncate" title={inspectedFeature.layerName}>
+                {inspectedFeature.layerName}
+              </div>
+            </div>
+            <button
+              type="button"
+              aria-label="关闭要素属性卡"
+              onClick={() => setInspectedFeature(null)}
+              className="w-6 h-6 rounded-md flex items-center justify-center bg-on-background/5 hover:bg-on-background/10 text-on-background/60 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" strokeWidth={1.5} />
+            </button>
+          </div>
+          <div className="mt-2 space-y-1.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-on-background/55">几何类型</span>
+              <span className="font-mono text-on-background/85">{inspectedFeature.geometryType}</span>
+            </div>
+            {inspectedFeature.measurementLabel && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-on-background/55">测地量算</span>
+                <span className="font-mono tabular-nums font-medium text-primary-container">
+                  {inspectedFeature.measurementLabel}
+                </span>
+              </div>
+            )}
+            {inspectedFeature.properties.length > 0 && (
+              <div className="pt-1.5 mt-1.5 border-t border-outline/60 space-y-1 max-h-36 overflow-y-auto no-scrollbar">
+                {inspectedFeature.properties.map(([k, v]) => (
+                  <div key={k} className="flex items-start justify-between gap-2">
+                    <span className="text-on-background/50 shrink-0 max-w-[100px] truncate" title={k}>{k}</span>
+                    <span className="text-on-background/85 text-right break-all">{v}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
   );
 };
 

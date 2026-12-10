@@ -23,6 +23,7 @@ import CesiumGlobe from './components/CesiumGlobe';
 import OpenLayersMap from './components/OpenLayersMap';
 import BootScreen from './components/BootScreen';
 import Chat from './components/Chat';
+import { KnowledgeBaseDrawer } from './components/KnowledgeBaseDrawer';
 import { ComplianceResultPanel } from './components/compliance/ComplianceResultPanel';
 import { GroupedLayerPanel } from './components/compliance/GroupedLayerPanel';
 import {
@@ -35,9 +36,9 @@ import { ensureBackendHealth, loadProvinceCollection, resetBootstrapCache } from
 import { cn } from './lib/utils';
 import { drawerGlassStyle, glassLightStyle, glassStyle } from './lib/glass';
 import { COMPLIANCE_PANEL_GAP, COMPLIANCE_PANEL_WIDTH } from './lib/mapViewport';
-import { executeBrowserTool, getBrowserMapContext } from './gis/browserBridge';
+import { clearBrowserUserLayers, executeBrowserTool, getBrowserMapContext } from './gis/browserBridge';
 import type { AvailableVectorFile, UserVectorLayerState } from './gis/contracts';
-import { listVectorDatasets } from './gis/fileReferenceStore';
+import { hideVectorDataset, listVectorDatasets } from './gis/fileReferenceStore';
 import { useMapViewerState } from './hooks/useMapViewerState';
 import { useAgentSession, resolveFollowUpContext } from './hooks/useAgentSession';
 import { useDocumentManager, isIndexedStatus, indexingStatusLabel } from './hooks/useDocumentManager';
@@ -92,6 +93,8 @@ export default function App() {
 
   // ==================== 2.5 双模式合规工作台状态 ====================
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('knowledge');
+  const [kbDrawerOpen, setKbDrawerOpen] = useState(false);
+  const [clearedLayersTurnId, setClearedLayersTurnId] = useState<string | null>(null);
 
   const session = useAgentSession({
     user,
@@ -152,6 +155,11 @@ export default function App() {
     ? []
     : (latestAssistantWithContext?.metadata?.citations ?? []);
 
+  const currentTurnId = latestComplianceTurn?.turnId ?? null;
+  const layersCleared = Boolean(
+    clearedLayersTurnId && (clearedLayersTurnId === currentTurnId || clearedLayersTurnId === '__cleared__')
+  );
+
   const complianceModel = useMemo(
     () =>
       projectComplianceReview({
@@ -159,8 +167,9 @@ export default function App() {
         citations: latestCitations,
         userLayers,
         activeRegionName: map.activeRegion?.name,
+        layersCleared,
       }),
-    [latestComplianceTurn, latestCitations, userLayers, map.activeRegion?.name]
+    [latestComplianceTurn, latestCitations, userLayers, map.activeRegion?.name, layersCleared]
   );
 
   const hasComplianceSignal = useMemo(
@@ -212,6 +221,19 @@ export default function App() {
       });
     } catch (error) {
       console.warn('缩放定位矢量图层失败:', error);
+    }
+  }, []);
+
+  const handleClearUserLayers = useCallback(() => {
+    if (clearBrowserUserLayers()) {
+      setUserLayers([]);
+      setClearedLayersTurnId(currentTurnId ?? '__cleared__');
+    }
+  }, [currentTurnId]);
+
+  const handleRemoveVectorFile = useCallback((fileRef: string) => {
+    if (hideVectorDataset(fileRef)) {
+      setAvailableFiles(listVectorDatasets());
     }
   }, []);
 
@@ -411,6 +433,8 @@ export default function App() {
           viewportWidth={map.viewportWidth}
           extraRightPadding={complianceExtraRightPadding}
           layers={map.layers}
+          userLayers={userLayers}
+          hideInspector={kbDrawerOpen}
           onReady={map.handleMapReady2D}
           onAgentLayerVisibilityChange={map.handleAgentLayerVisibilityChange}
         />
@@ -457,8 +481,27 @@ export default function App() {
             <span className="text-sm text-on-background/60">智能空间查询系统</span>
           </div>
           <nav className="flex items-center h-12 ml-2 gap-1">
-            <a className="nav-active text-xs font-medium h-full flex items-center px-3 transition-colors" href="#">检索</a>
-            <a className="text-xs font-medium h-full flex items-center px-3 transition-colors text-on-background/50 hover:text-on-background/85" href="/crawler/">知识库</a>
+            <button
+              type="button"
+              onClick={() => setKbDrawerOpen(false)}
+              className={cn(
+                'text-xs font-medium h-full flex items-center px-3 transition-colors cursor-pointer',
+                !kbDrawerOpen ? 'nav-active' : 'text-on-background/50 hover:text-on-background/85'
+              )}
+            >
+              检索
+            </button>
+            <button
+              type="button"
+              onClick={() => setKbDrawerOpen((prev) => !prev)}
+              aria-expanded={kbDrawerOpen}
+              className={cn(
+                'text-xs font-medium h-full flex items-center px-3 transition-colors cursor-pointer',
+                kbDrawerOpen ? 'nav-active' : 'text-on-background/50 hover:text-on-background/85'
+              )}
+            >
+              知识库
+            </button>
             {!isVisitor && (
               <a
                 className="text-xs font-medium h-full flex items-center px-3 text-on-background/35 opacity-60 cursor-not-allowed"
@@ -630,6 +673,7 @@ export default function App() {
               onToggleBaseLayer={map.toggleLayer}
               onToggleUserLayer={handleToggleUserLayer}
               onFitUserLayer={handleFitUserLayer}
+              onClearUserLayers={handleClearUserLayers}
             />
           ) : (
             <div
@@ -838,6 +882,7 @@ export default function App() {
               messages={session.messages}
               onSendMessage={session.handleChatSubmit}
               onVectorFilesSelected={handleVectorFilesSelected}
+              onRemoveVectorFile={handleRemoveVectorFile}
               availableFiles={availableFiles}
               reviewerEnabled={session.reviewerEnabled}
               onReviewerEnabledChange={session.setReviewerEnabled}
@@ -925,6 +970,15 @@ export default function App() {
           <span className="text-primary-container/75">WGS84</span>
         </motion.div>
       </main>
+
+      {/* Built-in Standard Knowledge Base Drawer */}
+      <KnowledgeBaseDrawer
+        open={kbDrawerOpen}
+        theme={theme}
+        detailDrawerOpen={isDrawerOpen}
+        onClose={() => setKbDrawerOpen(false)}
+        onSelectDocumentId={doc.handleCitationClick}
+      />
 
       {/* Details Drawer */}
       <AnimatePresence>

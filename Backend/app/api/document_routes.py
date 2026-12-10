@@ -4,8 +4,9 @@ Document management and authenticated download routes.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import json
+import logging
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 from uuid import UUID
@@ -33,6 +34,7 @@ from app.services.document_repository import DocumentRepository
 from app.services.document_service import DocumentService
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 DOCUMENT_UPLOAD_DISABLED_DETAIL = (
     "Document upload and object-storage workflows are disabled. "
@@ -379,26 +381,144 @@ async def download_document_by_id(
         ) from exc
 
 
+_CATALOG_FALLBACK_EPOCH = datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+
+async def _list_mysql_catalog_standards(
+    *,
+    offset: int,
+    limit: int,
+    asset_service: DocumentAssetService,
+) -> dict[str, Any]:
+    from sqlalchemy import text
+    from app.core.database import db_manager
+
+    if not db_manager.mysql_sessionmaker:
+        return {"total": 0, "documents": []}
+
+    safe_offset = max(0, int(offset))
+    safe_limit = max(0, min(100, int(limit)))
+    try:
+        available = await asset_service.get_metadata_columns()
+        desired_cols = [
+            "standard_id",
+            "standard_code",
+            "chinese_name",
+            "document_type",
+            "standard_status",
+            "release_unit",
+            "minio_object_name",
+            "asset_status",
+            "file_size_bytes",
+            "mime_type",
+            "asset_imported_at",
+        ]
+        select_cols = [c for c in desired_cols if c in available]
+        if "standard_id" not in select_cols:
+            return {"total": 0, "documents": []}
+
+        async with db_manager.get_mysql_session() as session:
+            total = int(
+                (await session.execute(text("SELECT COUNT(*) FROM geoai_metadata"))).scalar_one()
+            )
+            if safe_limit == 0 or safe_offset >= total:
+                return {"total": total, "documents": []}
+            rows = (
+                await session.execute(
+                    text(
+                        f"""
+                        SELECT {', '.join(select_cols)}
+                        FROM geoai_metadata
+                        ORDER BY standard_id DESC
+                        LIMIT :limit OFFSET :offset
+                        """
+                    ),
+                    {"limit": safe_limit, "offset": safe_offset},
+                )
+            ).mappings().all()
+    except Exception as exc:
+        logger.warning("Failed to list MySQL geoai_metadata catalog: %s", exc)
+        return {"total": 0, "documents": []}
+
+    docs = []
+    for row in rows:
+        sid = str(row.get("standard_id") or "").strip()
+        if not sid:
+            continue
+        namespaced_id = f"std:{sid}"
+        code = str(row.get("standard_code") or "").strip()
+        title = str(row.get("chinese_name") or code or f"标准 {sid}").strip()
+        object_name = str(row.get("minio_object_name") or "").strip()
+        asset_status = str(row.get("asset_status") or "").strip().lower()
+        can_download = bool(settings.DOCUMENT_UPLOAD_ENABLED and object_name and asset_status == "ready")
+        imported_at = row.get("asset_imported_at")
+        ts = imported_at if isinstance(imported_at, datetime) else _CATALOG_FALLBACK_EPOCH
+        docs.append(
+            {
+                "id": namespaced_id,
+                "title": title,
+                "filename": code or title,
+                "file_type": "pdf",
+                "file_size": int(row.get("file_size_bytes") or 0),
+                "mime_type": str(row.get("mime_type") or "application/pdf"),
+                "sha256": "",
+                "index_status": "indexed",
+                "last_error": None,
+                "metadata": {
+                    "standard_code": code,
+                    "document_type": row.get("document_type"),
+                    "standard_status": row.get("standard_status"),
+                    "release_unit": row.get("release_unit"),
+                },
+                "chunk_count": 0,
+                "created_at": ts,
+                "updated_at": ts,
+                "download_url": asset_service.build_download_url(namespaced_id) if can_download else None,
+                "download_available": can_download,
+            }
+        )
+    return {"total": total, "documents": docs}
+
+
 @router.get("/list", response_model=DocumentListResponse)
 async def list_documents(
-    page: int = Query(1, description="Page number."),
-    page_size: int = Query(20, description="Page size."),
+    page: int = Query(1, ge=1, description="Page number."),
+    page_size: int = Query(20, ge=1, le=100, description="Page size."),
     file_type: Optional[str] = Query(None, description="File type filter."),
     repository: DocumentRepository = Depends(get_document_repository),
+    asset_service: DocumentAssetService = Depends(DocumentAssetService),
     _current_user=Depends(require_authenticated_user),
 ):
-    result = await repository.list_documents(page=page, page_size=page_size, file_type=file_type)
+    pg_result = await repository.list_documents(page=page, page_size=page_size, file_type=file_type)
+    pg_total = int(pg_result["total"])
+    docs = [
+        {
+            **document,
+            "download_available": bool(document.get("download_url")),
+        }
+        for document in pg_result["documents"]
+    ]
+
+    normalized_ft = file_type.lower().lstrip(".") if isinstance(file_type, str) and file_type.strip() else None
+    include_catalog = normalized_ft is None or normalized_ft == "pdf"
+    total = pg_total
+    if include_catalog:
+        global_offset = (page - 1) * page_size
+        remaining = max(0, page_size - len(docs))
+        catalog_offset = max(0, global_offset - pg_total)
+        catalog = await _list_mysql_catalog_standards(
+            offset=catalog_offset,
+            limit=remaining,
+            asset_service=asset_service,
+        )
+        total = pg_total + int(catalog["total"])
+        docs.extend(catalog["documents"])
+
     return {
         "page": page,
         "page_size": page_size,
-        "total": result["total"],
-        "documents": [
-            {
-                **document,
-                "download_available": bool(document.get("download_url")),
-            }
-            for document in result["documents"]
-        ],
+        "total": total,
+        "documents": docs,
     }
 
 

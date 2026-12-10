@@ -3,6 +3,8 @@ import type { BrowserMapAction, BrowserMapContext, BrowserToolReceipt } from './
 interface BrowserRuntime {
   execute(runId: string, toolCallId: string, action: BrowserMapAction): Promise<Record<string, unknown>>;
   snapshot(): BrowserMapContext;
+  exportGeoJson?: (layerRefs?: string[]) => Record<string, unknown>;
+  clearUserLayers?: () => void;
 }
 
 type BrowserRuntimeKind = '2d' | '3d';
@@ -24,6 +26,16 @@ export const setActiveBrowserGisRuntime = (kind: BrowserRuntimeKind) => {
 const getActiveRuntime = () => activeRuntimeKind ? runtimes.get(activeRuntimeKind) ?? null : null;
 
 export const getBrowserMapContext = () => getActiveRuntime()?.snapshot() ?? null;
+
+export const exportBrowserUserLayersGeoJson = (layerRefs?: string[]): Record<string, unknown> | null =>
+  getActiveRuntime()?.exportGeoJson?.(layerRefs) ?? null;
+
+export const clearBrowserUserLayers = (): boolean => {
+  const runtime = getActiveRuntime();
+  if (!runtime?.clearUserLayers) return false;
+  runtime.clearUserLayers();
+  return true;
+};
 
 const executeWithDeadline = async (
   runtime: BrowserRuntime,

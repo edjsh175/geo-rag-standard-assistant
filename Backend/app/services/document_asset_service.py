@@ -141,7 +141,51 @@ class DocumentAssetService:
 
         return dict(row) if row else None
 
+    async def get_metadata_row_by_standard_id(self, standard_id: str) -> Optional[Dict[str, Any]]:
+        if not db_manager.mysql_sessionmaker:
+            return None
+        clean_id = standard_id.strip()
+        if not clean_id.isdigit():
+            return None
+        available = await self.get_metadata_columns()
+        select_cols = [c for c in (*BASE_METADATA_COLUMNS, *ASSET_METADATA_COLUMNS) if c in available]
+        if not select_cols:
+            return None
+        sql = text(
+            f"SELECT {', '.join(select_cols)} FROM {GEOAI_METADATA_TABLE} WHERE standard_id = :sid LIMIT 1"
+        )
+        async with db_manager.get_mysql_session() as session:
+            row = (await session.execute(sql, {"sid": int(clean_id)})).mappings().first()
+        return dict(row) if row else None
+
     async def get_document_detail_payload(self, doc_id: str) -> Optional[Dict[str, Any]]:
+        if str(doc_id).startswith("std:"):
+            sid = str(doc_id)[4:].strip()
+            metadata_row = await self.get_metadata_row_by_standard_id(sid)
+            if not metadata_row:
+                return None
+            standard_code = str(metadata_row.get("standard_code") or "").strip()
+            title = str(metadata_row.get("chinese_name") or standard_code or f"标准 {sid}").strip()
+            synthetic_record: Dict[str, Any] = {
+                "id": f"std:{sid}",
+                "standard_code": standard_code,
+                "document_name": title,
+                "section_title": str(metadata_row.get("document_type") or "规划标准规范"),
+                "content": str(metadata_row.get("application_scope") or title),
+                "keyword": metadata_row.get("keyword"),
+                "chinese_name": metadata_row.get("chinese_name"),
+                "english_name": metadata_row.get("english_name"),
+                "release_date": metadata_row.get("release_date"),
+                "implement_date": metadata_row.get("implement_date"),
+                "standard_status": metadata_row.get("standard_status"),
+                "release_unit": metadata_row.get("release_unit"),
+                "charge_unit": metadata_row.get("charge_unit"),
+                "draft_unit": metadata_row.get("draft_unit"),
+                "replace_standard": metadata_row.get("replace_standard"),
+                "application_scope": metadata_row.get("application_scope"),
+            }
+            return self._build_document_detail_payload(synthetic_record, metadata_row)
+
         record = await self.get_document_record(doc_id)
         if not record:
             return None
@@ -154,17 +198,28 @@ class DocumentAssetService:
         return self._build_document_detail_payload(record, metadata_row)
 
     async def get_download_target(self, doc_id: str) -> Optional[Dict[str, Any]]:
-        record = await self.get_document_record(doc_id)
-        if not record:
-            return None
+        if str(doc_id).startswith("std:"):
+            sid = str(doc_id)[4:].strip()
+            metadata_row = await self.get_metadata_row_by_standard_id(sid)
+            if not metadata_row:
+                return None
+            standard_code = str(metadata_row.get("standard_code") or f"std_{sid}").strip()
+            record: Dict[str, Any] = {
+                "id": f"std:{sid}",
+                "document_name": metadata_row.get("chinese_name") or f"{standard_code}.pdf",
+            }
+        else:
+            record = await self.get_document_record(doc_id)
+            if not record:
+                return None
 
-        standard_code = str(record.get("standard_code", "")).strip()
-        if not standard_code:
-            return None
+            standard_code = str(record.get("standard_code", "")).strip()
+            if not standard_code:
+                return None
 
-        metadata_row = await self.get_metadata_row_by_standard_code(standard_code)
-        if not metadata_row:
-            return None
+            metadata_row = await self.get_metadata_row_by_standard_code(standard_code)
+            if not metadata_row:
+                return None
 
         object_name = (metadata_row.get("minio_object_name") or "").strip()
         asset_status = (metadata_row.get("asset_status") or "").strip().lower()
