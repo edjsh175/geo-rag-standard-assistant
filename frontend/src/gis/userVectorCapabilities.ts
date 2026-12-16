@@ -201,17 +201,27 @@ export const createUserVectorCapabilities = (
       });
       return { fitted: true, layer_count: matched };
     },
-    exportGeoJson(layerRefs?: string[]): Record<string, unknown> {
-      const targetRecords =
+    exportGeoJson(
+      layerRefs?: string[],
+      options?: { includeHidden?: boolean },
+    ): Record<string, unknown> {
+      const candidateRecords =
         layerRefs && layerRefs.length > 0
           ? layerRefs
               .map((ref) => records.get(ref))
               .filter((rec): rec is RecordState => Boolean(rec))
           : [...records.values()];
+      const includeHidden = options?.includeHidden === true;
+      const visibleRecords = includeHidden
+        ? candidateRecords
+        : candidateRecords.filter((rec) => rec.layer.getVisible());
+      const targetRecords =
+        includeHidden || visibleRecords.length > 0 ? visibleRecords : candidateRecords;
       const projection = map.getView().getProjection();
       const exportedFeatures: Array<Record<string, unknown>> = [];
       for (const record of targetRecords) {
         const role = classifyComplianceLayerRole(record.name);
+        const isVisible = record.layer.getVisible();
         for (const item of record.features) {
           const geometry = item.feature.getGeometry();
           if (!geometry) continue;
@@ -228,6 +238,10 @@ export const createUserVectorCapabilities = (
             }),
             properties: {
               ...props,
+              layer_name: record.name,
+              layer_ref: record.layer_ref,
+              layer_role: role,
+              layer_visible: isVisible,
               _layer_name: record.name,
               _layer_ref: record.layer_ref,
               _compliance_role: role,

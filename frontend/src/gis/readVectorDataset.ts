@@ -10,6 +10,107 @@ export interface ParsedVectorDataset {
 
 type CoordConverter = (coord: [number, number]) => [number, number];
 
+const GEOJSON_GEOMETRY_TYPES = new Set([
+  'Point',
+  'MultiPoint',
+  'LineString',
+  'MultiLineString',
+  'Polygon',
+  'MultiPolygon',
+  'GeometryCollection',
+]);
+
+const isTextDecoderSupported = (encoding: string): boolean => {
+  try {
+    new TextDecoder(encoding);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+export const resolveShapefileEncoding = (cpgText: string | null | undefined): string => {
+  const cleaned = (cpgText ?? '').replace(/^\uFEFF/, '').trim();
+  if (!cleaned) return 'utf-8';
+  const compact = cleaned.toUpperCase().replace(/[\s_-]+/g, '');
+  const candidates: string[] = [];
+  if (compact === 'GB18030') {
+    candidates.push('gb18030', 'gbk');
+  } else if (compact === 'GB2312') {
+    candidates.push('gb2312', 'gbk');
+  } else if (
+    compact === 'GBK' ||
+    compact === '936' ||
+    compact === 'CP936' ||
+    compact === 'MS936' ||
+    compact === 'OEM936' ||
+    compact === 'ANSI936' ||
+    compact === 'WINDOWS936'
+  ) {
+    candidates.push('gbk');
+  } else if (compact === 'UTF8' || compact === '65001' || compact === 'CP65001') {
+    candidates.push('utf-8');
+  } else if (compact === 'BIG5' || compact === '950' || compact === 'CP950') {
+    candidates.push('big5');
+  } else if (
+    compact === 'ISO88591' ||
+    compact === 'LATIN1' ||
+    compact === '1252' ||
+    compact === 'CP1252' ||
+    compact === 'WINDOWS1252'
+  ) {
+    candidates.push('windows-1252');
+  } else {
+    candidates.push(cleaned.toLowerCase());
+  }
+  for (const candidate of candidates) {
+    if (isTextDecoderSupported(candidate)) {
+      return candidate;
+    }
+  }
+  return 'utf-8';
+};
+
+const assertValidGeoJsonLonLat = (lon: number, lat: number): void => {
+  if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
+    throw new GisExecutionError(
+      'INVALID_GEOMETRY',
+      'GeoJSON 坐标包含无效数值 (NaN/Infinity)，请检查矢量文件后重新上传',
+    );
+  }
+  if (Math.abs(lon) > 180 || Math.abs(lat) > 90) {
+    throw new GisExecutionError(
+      'INVALID_GEOMETRY',
+      `GeoJSON 坐标超出经纬度范围 [-180..180, -90..90]（检测到 [${lon}, ${lat}]，疑似未投影平面坐标），请提供 WGS84/CGCS2000 经纬度 GeoJSON 或携带 .prj 的 Shapefile`,
+    );
+  }
+};
+
+const validateGeoJsonCoords = (coords: unknown): void => {
+  if (!Array.isArray(coords)) return;
+  if (coords.length >= 2 && typeof coords[0] === 'number' && typeof coords[1] === 'number') {
+    assertValidGeoJsonLonLat(coords[0], coords[1]);
+    return;
+  }
+  for (const item of coords) {
+    validateGeoJsonCoords(item);
+  }
+};
+
+export const validateGeoJsonGeometryLonLat = (geometry: Record<string, unknown>): void => {
+  if (geometry.type === 'GeometryCollection' && Array.isArray(geometry.geometries)) {
+    for (const child of geometry.geometries) {
+      if (child && typeof child === 'object' && !Array.isArray(child)) {
+        validateGeoJsonGeometryLonLat(child as Record<string, unknown>);
+      }
+    }
+    return;
+  }
+  if (Array.isArray(geometry.coordinates)) {
+    validateGeoJsonCoords(geometry.coordinates);
+  }
+};
+
 const isGeographicWkt = (wkt: string): boolean => {
   const trimmed = wkt.trim().toUpperCase();
   return trimmed.startsWith('GEOGCS[') || trimmed.startsWith('GEOGCRS[');
@@ -118,18 +219,29 @@ export const readVectorDataset = async (fileRef: string): Promise<ParsedVectorDa
     } catch (error) {
       throw new GisExecutionError('VECTOR_PARSE_FAILED', error instanceof Error ? error.message : 'GeoJSON 解析失败');
     }
-    const features: Array<Record<string, unknown>> = payload.type === 'FeatureCollection' && Array.isArray(payload.features)
-      ? payload.features as Array<Record<string, unknown>>
-      : payload.type === 'Feature'
-        ? [payload as Record<string, unknown>]
-        : [];
+    const features: Array<Record<string, unknown>> =
+      payload.type === 'FeatureCollection' && Array.isArray(payload.features)
+        ? (payload.features as Array<Record<string, unknown>>)
+        : payload.type === 'Feature'
+          ? [payload as Record<string, unknown>]
+          : typeof payload.type === 'string' && GEOJSON_GEOMETRY_TYPES.has(payload.type)
+            ? [{ type: 'Feature', geometry: payload, properties: {} }]
+            : [];
     if (!features.length) throw new GisExecutionError('EMPTY_VECTOR_DATASET', '矢量数据集没有可显示要素');
+    for (const feature of features) {
+      const geom = feature?.geometry;
+      if (geom && typeof geom === 'object' && !Array.isArray(geom)) {
+        validateGeoJsonGeometryLonLat(geom as Record<string, unknown>);
+      }
+    }
     return { name: dataset.name, features };
   }
 
   const prjWkt = dataset.prj ? await dataset.prj.text() : null;
+  const cpgText = dataset.cpg ? await dataset.cpg.text() : null;
+  const encoding = resolveShapefileEncoding(cpgText);
   const convert = buildProj4Converter(prjWkt);
-  const source = await shapefile.open(await dataset.shp.arrayBuffer(), await dataset.dbf.arrayBuffer(), { encoding: 'utf-8' });
+  const source = await shapefile.open(await dataset.shp.arrayBuffer(), await dataset.dbf.arrayBuffer(), { encoding });
   const features: Array<Record<string, unknown>> = [];
   while (true) {
     const result = await source.read();

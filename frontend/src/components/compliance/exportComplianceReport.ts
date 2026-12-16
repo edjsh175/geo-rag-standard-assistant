@@ -8,9 +8,23 @@ const VERDICT_LABEL: Record<ComplianceReviewPanelModel['verdict'], string> = {
 };
 
 const RIGIDITY_LABEL: Record<ConstraintRigidity, string> = {
-  HARD_VETO: '刚性禁建（一票否决）',
-  DEDUCTIBLE_SETBACK: '可扣减退让',
-  ADVISORY: '专项论证',
+  HARD_VETO: '刚性禁建否决（一票否决）',
+  DEDUCTIBLE_SETBACK: '可扣减退距',
+  ADVISORY: '提示建议',
+};
+
+export interface ComplianceReportExportOptions {
+  generatedAt?: Date;
+  originalQuery?: string;
+}
+
+export type ReportableComplianceModel = ComplianceReviewPanelModel & {
+  originalQuery?: string;
+  metrics:
+    | (NonNullable<ComplianceReviewPanelModel['metrics']> & {
+        boundaryBasisNotes?: string[];
+      })
+    | null;
 };
 
 export function escapeMdTableCell(value: string): string {
@@ -34,9 +48,19 @@ export function sanitizeFilename(filename: string): string {
  * 生成结构化、双证据绑定的《建设项目选址合规预审报告》Markdown 文本。
  */
 export function buildComplianceReportMarkdown(
-  model: ComplianceReviewPanelModel,
-  generatedAt: Date = new Date(),
+  model: ReportableComplianceModel,
+  generatedAtOrOptions: Date | ComplianceReportExportOptions = new Date(),
 ): string {
+  const generatedAt =
+    generatedAtOrOptions instanceof Date
+      ? generatedAtOrOptions
+      : (generatedAtOrOptions.generatedAt ?? new Date());
+  const rawQuery =
+    generatedAtOrOptions instanceof Date
+      ? model.originalQuery
+      : (generatedAtOrOptions.originalQuery ?? model.originalQuery);
+  const originalQuery = typeof rawQuery === 'string' ? rawQuery.replace(/\r?\n/g, ' ').trim() : '';
+
   const timestamp = generatedAt.toLocaleString('zh-CN', { hour12: false });
   const regionText = model.activeRegionName || '未指定行政区（默认范围）';
   const lines: string[] = [
@@ -44,11 +68,16 @@ export function buildComplianceReportMarkdown(
     '',
     `- **生成时间**：${timestamp}`,
     `- **审查行政区**：${regionText}`,
-    `- **综合判定结论**：**${VERDICT_LABEL[model.verdict]}**`,
   ];
 
+  if (originalQuery) {
+    lines.push(`- **原始审查问题**：${originalQuery}`);
+  }
+
+  lines.push(`- **综合判定结论**：**${VERDICT_LABEL[model.verdict]}**`);
+
   if (model.rigidityTier) {
-    lines.push(`- **管控刚性等级**：${RIGIDITY_LABEL[model.rigidityTier]}`);
+    lines.push(`- **管控刚性级别**：${RIGIDITY_LABEL[model.rigidityTier]}`);
   }
 
   lines.push('', '## 一、审查结论与处置建议', '', model.verdictReason);
@@ -80,7 +109,13 @@ export function buildComplianceReportMarkdown(
       `| 压占冲突面积 | ${formatComplianceArea(m.overlapAreaM2)} | 占比 ${m.overlapRatioPct.toFixed(2)}% |`,
       `| 扣减后合规净用地面积 | ${formatComplianceArea(m.netUsableAreaM2)} | 扣除压占并集后剩余净地 |`,
     );
-    if (m.boundaryBasisNote) {
+    const basisNotes = m.boundaryBasisNotes?.filter((note) => note.trim().length > 0) ?? [];
+    if (basisNotes.length > 1) {
+      lines.push('', '- **几何基准说明**：');
+      for (const note of basisNotes) {
+        lines.push(`  - ${note}`);
+      }
+    } else if (m.boundaryBasisNote) {
       lines.push('', `- **几何基准说明**：${m.boundaryBasisNote}`);
     }
     lines.push(`- **计算引擎说明**：${m.crsNote}`);
@@ -90,14 +125,15 @@ export function buildComplianceReportMarkdown(
         '',
         '### 多约束分项压占明细',
         '',
-        '| 约束项 | 刚性等级 | 压占面积 | 状态 |',
-        '| :--- | :--- | ---: | :--- |',
+        '| 约束项 | 缓冲退距 | 管控刚性级别 | 压占面积 | 状态 |',
+        '| :--- | ---: | :--- | ---: | :--- |',
       );
       for (const item of m.constraintBreakdowns) {
+        const bufferText = item.bufferDistanceM !== undefined ? `${item.bufferDistanceM} m` : '—';
         const rigidity = item.rigidity ? RIGIDITY_LABEL[item.rigidity] : '—';
         const status = item.overlapAreaM2 > 0 ? '存在压占' : '未压占';
         lines.push(
-          `| ${escapeMdTableCell(item.label)} | ${rigidity} | ${formatComplianceArea(item.overlapAreaM2)} | ${status} |`,
+          `| ${escapeMdTableCell(item.label)} | ${bufferText} | ${rigidity} | ${formatComplianceArea(item.overlapAreaM2)} | ${status} |`,
         );
       }
     }
@@ -106,19 +142,21 @@ export function buildComplianceReportMarkdown(
   lines.push('', '## 三、引用规范依据与证据溯源', '');
   if (model.rules.length > 0) {
     lines.push(
-      '| 标准名称 | 适用范围 | 管控参数 | 退距阈值 | Evidence ID |',
-      '| :--- | :--- | :--- | ---: | :--- |',
+      '| 规范编号 | 标准名称 | 适用范围 | 管控参数 | 退距阈值 | Evidence ID |',
+      '| :--- | :--- | :--- | :--- | ---: | :--- |',
     );
     for (const rule of model.rules) {
+      const codeText = rule.standardCode ? `\`${escapeMdTableCell(rule.standardCode)}\`` : '—';
       const distText = rule.parameterValueM !== undefined ? `${rule.parameterValueM} m` : '—';
       lines.push(
-        `| ${escapeMdTableCell(rule.standardTitle)} | ${escapeMdTableCell(rule.regionScope)} | ${escapeMdTableCell(rule.parameterName)} | ${distText} | \`${escapeMdTableCell(rule.evidenceId)}\` |`,
+        `| ${codeText} | ${escapeMdTableCell(rule.standardTitle)} | ${escapeMdTableCell(rule.regionScope)} | ${escapeMdTableCell(rule.parameterName)} | ${distText} | \`${escapeMdTableCell(rule.evidenceId)}\` |`,
       );
     }
     lines.push('');
     for (const rule of model.rules) {
+      const codePrefix = rule.standardCode ? `[${escapeMdTableCell(rule.standardCode)}] ` : '';
       lines.push(
-        `- **${escapeMdTableCell(rule.standardTitle)}**（\`${escapeMdTableCell(rule.evidenceId)}\`）：${String(rule.clauseSummary).replace(/\r?\n/g, ' ').trim()}`,
+        `- **${codePrefix}${escapeMdTableCell(rule.standardTitle)}**（Evidence ID: \`${escapeMdTableCell(rule.evidenceId)}\`）：${String(rule.clauseSummary).replace(/\r?\n/g, ' ').trim()}`,
       );
     }
   } else {

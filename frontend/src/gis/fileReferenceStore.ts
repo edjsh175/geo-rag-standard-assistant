@@ -8,7 +8,15 @@ type DatasetRecord = AvailableVectorFile & {
   superseded?: boolean;
   dataset:
     | { format: 'geojson'; name: string; file: BrowserFile }
-    | { format: 'shapefile'; name: string; shp: BrowserFile; dbf: BrowserFile; shx?: BrowserFile; prj?: BrowserFile };
+    | {
+        format: 'shapefile';
+        name: string;
+        shp: BrowserFile;
+        dbf: BrowserFile;
+        shx?: BrowserFile;
+        prj?: BrowserFile;
+        cpg?: BrowserFile;
+      };
 };
 
 const computeFingerprint = (bytes: Uint8Array): string => {
@@ -125,7 +133,7 @@ const fromZip = async (file: BrowserFile): Promise<BrowserFile[]> => {
     const dotIdx = baseName.lastIndexOf('.');
     if (dotIdx <= 0) return false;
     const ext = baseName.slice(dotIdx + 1).toLowerCase();
-    return ['shp', 'dbf', 'shx', 'prj'].includes(ext);
+    return ['shp', 'dbf', 'shx', 'prj', 'cpg'].includes(ext);
   });
   return Promise.all(entries.map(async (entry) => {
     const name = entry.name.split('/').pop() ?? entry.name;
@@ -169,11 +177,17 @@ export const registerVectorDataset = async (input: FileList | File[]): Promise<A
   const shp = indexed.find((item) => item.ext === 'shp');
   const dbf = indexed.find((item) => item.ext === 'dbf');
   if (!shp || !dbf || indexed.some((item) => item.base.toLowerCase() !== shp.base.toLowerCase())) {
-    throw new GisExecutionError('INVALID_ARGUMENT', 'Shapefile 需要同名 .shp 与 .dbf，可附带 .shx/.prj，或选择单个 ZIP');
+    throw new GisExecutionError('INVALID_ARGUMENT', 'Shapefile 需要同名 .shp 与 .dbf，可附带 .shx/.prj/.cpg，或选择单个 ZIP');
   }
+  const shx = indexed.find((item) => item.ext === 'shx');
+  const prj = indexed.find((item) => item.ext === 'prj');
+  const cpg = indexed.find((item) => item.ext === 'cpg');
   const shpBytes = new Uint8Array(await shp.file.arrayBuffer());
   const dbfBytes = new Uint8Array(await dbf.file.arrayBuffer());
-  const fingerprint = `${computeFingerprint(shpBytes)}|${computeFingerprint(dbfBytes)}`;
+  const shxFp = shx ? computeFingerprint(new Uint8Array(await shx.file.arrayBuffer())) : 'none';
+  const prjFp = prj ? computeFingerprint(new Uint8Array(await prj.file.arrayBuffer())) : 'none';
+  const cpgFp = cpg ? computeFingerprint(new Uint8Array(await cpg.file.arrayBuffer())) : 'none';
+  const fingerprint = `${computeFingerprint(shpBytes)}|${computeFingerprint(dbfBytes)}|shx:${shxFp}|prj:${prjFp}|cpg:${cpgFp}`;
   const identical = findExistingByNameAndFormat(shp.base, 'shapefile', fingerprint);
   if (identical) {
     return {
@@ -194,8 +208,9 @@ export const registerVectorDataset = async (input: FileList | File[]): Promise<A
       name: shp.base,
       shp: shp.file,
       dbf: dbf.file,
-      shx: indexed.find((item) => item.ext === 'shx')?.file,
-      prj: indexed.find((item) => item.ext === 'prj')?.file,
+      shx: shx?.file,
+      prj: prj?.file,
+      cpg: cpg?.file,
     },
   };
   records.set(record.file_ref, record);

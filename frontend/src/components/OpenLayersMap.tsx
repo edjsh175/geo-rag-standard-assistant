@@ -15,7 +15,7 @@ import { Style, Stroke, Fill } from 'ol/style';
 import Feature from 'ol/Feature';
 import { easeOut } from 'ol/easing';
 import type MapBrowserEvent from 'ol/MapBrowserEvent';
-import { X } from 'lucide-react';
+import { X, ChevronLeft, ChevronRight, ChevronDown, ChevronUp } from 'lucide-react';
 import { loadProvinceCollection } from '../lib/bootstrap';
 import { glassLightStyle } from '../lib/glass';
 import { getMapFitPadding, type MapLayoutMode } from '../lib/mapViewport';
@@ -23,6 +23,7 @@ import { useMapStore, INITIAL_VIEW, type ActiveRegion } from '../store/useMapSto
 import {
   classifyComplianceLayerRole,
   COMPLIANCE_ROLE_META,
+  type ComplianceLayerRole,
 } from '../gis/complianceLayerPresets';
 import {
   createBasemapFallbackController,
@@ -129,35 +130,88 @@ const SELECTED_STYLE = [
   })
 ];
 
-interface InspectedFeatureInfo {
+const MAX_COLLAPSED_INSPECTOR_PROPS = 8;
+
+const AUTHORITATIVE_AREA_FIELD_LABELS: Record<string, string> = {
+  overlap_area_m2: '压占面积',
+  net_usable_area_m2: '合规净用地',
+  area_m2: '要素面积',
+  site_area_m2: '地块面积',
+  left_area_m2: '原始地块',
+  deducted_area_m2: '扣减面积',
+};
+
+const formatAreaSquareMeters = (area: number): string => {
+  if (area >= 10_000) {
+    return `${(area / 10_000).toFixed(2)} 公顷 (${Math.round(area).toLocaleString('zh-CN')} m²)`;
+  }
+  return `${area.toLocaleString('zh-CN', { maximumFractionDigits: 2 })} m²`;
+};
+
+const parseNumericProp = (value: unknown): number | undefined => {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+};
+
+export const extractPostgisAuthoritativeArea = (
+  properties: Record<string, unknown>,
+  role: ComplianceLayerRole,
+): { formatted: string; fieldKey: string; fieldLabel: string } | undefined => {
+  const priorityOrder =
+    role === 'overlap_conflict'
+      ? ['overlap_area_m2', 'area_m2', 'net_usable_area_m2', 'site_area_m2', 'left_area_m2', 'deducted_area_m2']
+      : role === 'net_usable'
+        ? ['net_usable_area_m2', 'area_m2', 'overlap_area_m2', 'site_area_m2', 'left_area_m2', 'deducted_area_m2']
+        : ['overlap_area_m2', 'net_usable_area_m2', 'area_m2', 'site_area_m2', 'left_area_m2', 'deducted_area_m2'];
+  for (const fieldKey of priorityOrder) {
+    const num = parseNumericProp(properties[fieldKey]);
+    if (num !== undefined && num >= 0) {
+      return {
+        formatted: formatAreaSquareMeters(num),
+        fieldKey,
+        fieldLabel: AUTHORITATIVE_AREA_FIELD_LABELS[fieldKey] ?? '面积',
+      };
+    }
+  }
+  return undefined;
+};
+
+export interface InspectedFeatureInfo {
   layerRef: string;
   layerName: string;
   roleLabel: string;
   accentHex: string;
   geometryType: string;
+  authoritativeAreaLabel?: string;
+  authoritativeAreaFieldLabel?: string;
   measurementLabel?: string;
+  measurementKind?: 'area' | 'length';
   properties: Array<[string, string]>;
 }
 
 const formatFeatureMeasurement = (
   geometry: Feature['getGeometry'] extends () => infer G ? G : never,
   projection?: ReturnType<View['getProjection']>,
-): string | undefined => {
+): { label: string; kind: 'area' | 'length' } | undefined => {
   if (!geometry) return undefined;
   const gType = geometry.getType();
   const sphereOpts = projection ? { projection } : undefined;
   if (gType === 'Polygon' || gType === 'MultiPolygon') {
     const area = getSphereArea(geometry, sphereOpts);
     if (!Number.isFinite(area) || area <= 0) return undefined;
-    if (area >= 10_000) {
-      return `${(area / 10_000).toFixed(2)} 公顷 (${Math.round(area).toLocaleString('zh-CN')} m²)`;
-    }
-    return `${area.toLocaleString('zh-CN', { maximumFractionDigits: 2 })} m²`;
+    return { label: formatAreaSquareMeters(area), kind: 'area' };
   }
   if (gType === 'LineString' || gType === 'MultiLineString') {
     const len = getSphereLength(geometry, sphereOpts);
     if (!Number.isFinite(len) || len <= 0) return undefined;
-    return len >= 1000 ? `${(len / 1000).toFixed(2)} km` : `${len.toFixed(1)} m`;
+    return {
+      label: len >= 1000 ? `${(len / 1000).toFixed(2)} km` : `${len.toFixed(1)} m`,
+      kind: 'length',
+    };
   }
   return undefined;
 };
@@ -189,7 +243,9 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
   const visibleRef = useRef(visible);
 
   // 交互状态
-  const [inspectedFeature, setInspectedFeature] = useState<InspectedFeatureInfo | null>(null);
+  const [inspectedFeatures, setInspectedFeatures] = useState<InspectedFeatureInfo[]>([]);
+  const [inspectedIndex, setInspectedIndex] = useState(0);
+  const [showAllInspectedProps, setShowAllInspectedProps] = useState(false);
   const hoveredFeatureRef = useRef<Feature | null>(null);
   const selectedFeatureRef = useRef<Feature | null>(null);
   // 防止 store 订阅与自身点击重复触发
@@ -655,39 +711,54 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
     const viewport = map.getViewport();
     viewport.addEventListener('pointerleave', handlePointerLeave);
 
-    // —————— Click → 用户图层要素探查 或 行政区选中写入全局 Store ——————
+    // —————— Click → 用户图层要素探查（收集全部重叠要素）或 行政区选中写入全局 Store ——————
     map.on('singleclick', (evt: MapBrowserEvent<PointerEvent>) => {
-      let clickedUserFeature = false;
+      const hitFeatures: InspectedFeatureInfo[] = [];
+      const seenKeys = new Set<string>();
+      const viewProjection = map.getView().getProjection();
       map.forEachFeatureAtPixel(
         evt.pixel,
         (feature, layer) => {
-          if (clickedUserFeature) return true;
-          clickedUserFeature = true;
           const f = feature as Feature;
           const layerRef = String(layer?.get('gisUserLayerRef') ?? '');
+          const featureRef = String(f.get('gisFeatureRef') ?? '');
+          const dedupKey = featureRef ? `${layerRef}:${featureRef}` : '';
+          if (dedupKey && seenKeys.has(dedupKey)) return;
+          if (dedupKey) seenKeys.add(dedupKey);
           const layerName = String(layer?.get('gisUserLayerName') ?? layer?.get('gisLayerName') ?? '矢量要素');
           const role = classifyComplianceLayerRole(layerName);
           const roleMeta = COMPLIANCE_ROLE_META[role];
           const geom = f.getGeometry();
-          const props = Object.entries(f.getProperties())
+          const rawProps = f.getProperties() as Record<string, unknown>;
+          const authoritativeArea = extractPostgisAuthoritativeArea(rawProps, role);
+          const measurement = formatFeatureMeasurement(geom, viewProjection);
+          const props = Object.entries(rawProps)
             .filter(([k, v]) => k !== 'geometry' && k !== 'gisFeatureRef' && v != null && String(v).trim() !== '')
-            .slice(0, 8)
             .map(([k, v]): [string, string] => [k, typeof v === 'object' ? JSON.stringify(v) : String(v)]);
-          setInspectedFeature({
+          hitFeatures.push({
             layerRef,
             layerName,
             roleLabel: roleMeta.label,
             accentHex: roleMeta.accentHex,
             geometryType: geom?.getType() ?? 'Unknown',
-            measurementLabel: formatFeatureMeasurement(geom, map.getView().getProjection()),
+            authoritativeAreaLabel: authoritativeArea?.formatted,
+            authoritativeAreaFieldLabel: authoritativeArea?.fieldLabel,
+            measurementLabel: measurement?.label,
+            measurementKind: measurement?.kind,
             properties: props,
           });
-          return true;
         },
         { hitTolerance: 4, layerFilter: (l) => Boolean(l.get('gisUserLayerRef')) }
       );
-      if (clickedUserFeature) return;
-      setInspectedFeature(null);
+      if (hitFeatures.length > 0) {
+        setInspectedFeatures(hitFeatures);
+        setInspectedIndex(0);
+        setShowAllInspectedProps(false);
+        return;
+      }
+      setInspectedFeatures([]);
+      setInspectedIndex(0);
+      setShowAllInspectedProps(false);
       if (!provincesLayer.getVisible()) return;
 
       let clicked = false;
@@ -807,49 +878,109 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
     }
   }, [layers, theme]);
 
-  // 清空图层、隐藏对应图层或打开知识库抽屉时自动关闭要素探查卡，防止僵尸残留
+  // 清空图层、隐藏对应图层或打开知识库抽屉时自动过滤/关闭要素探查卡，防止僵尸残留
   useEffect(() => {
-    if (!inspectedFeature) return;
+    if (inspectedFeatures.length === 0) return;
     if (hideInspector) {
-      setInspectedFeature(null);
+      setInspectedFeatures([]);
+      setInspectedIndex(0);
+      setShowAllInspectedProps(false);
       return;
     }
     if (userLayers) {
-      const matched = userLayers.find((item) => item.layer_ref === inspectedFeature.layerRef);
-      if (!matched || !matched.visible) {
-        setInspectedFeature(null);
+      const visibleRefs = new Set(
+        userLayers.filter((item) => item.visible).map((item) => item.layer_ref)
+      );
+      const remaining = inspectedFeatures.filter((item) => visibleRefs.has(item.layerRef));
+      if (remaining.length !== inspectedFeatures.length) {
+        setInspectedFeatures(remaining);
+        setInspectedIndex((idx) => Math.min(idx, Math.max(0, remaining.length - 1)));
+        setShowAllInspectedProps(false);
       }
     }
-  }, [hideInspector, inspectedFeature, userLayers]);
+  }, [hideInspector, inspectedFeatures, userLayers]);
+
+  const activeInspectedFeature = inspectedFeatures[inspectedIndex] ?? null;
+  const visibleInspectedProps = activeInspectedFeature
+    ? showAllInspectedProps
+      ? activeInspectedFeature.properties
+      : activeInspectedFeature.properties.slice(0, MAX_COLLAPSED_INSPECTOR_PROPS)
+    : [];
+  const hasOverflowInspectedProps = Boolean(
+    activeInspectedFeature && activeInspectedFeature.properties.length > MAX_COLLAPSED_INSPECTOR_PROPS
+  );
 
   return (
     <div className={visible ? 'relative w-full h-full' : 'hidden'}>
       <div ref={mapElement} className="w-full h-full" />
-      {visible && !hideInspector && inspectedFeature && (
+      {visible && !hideInspector && activeInspectedFeature && (
         <div
           data-testid="map-feature-inspector"
-          className="glass-light absolute top-40 left-6 z-30 w-64 rounded-xl border border-outline p-3.5 shadow-lg pointer-events-auto"
+          className="glass-light absolute top-40 left-6 z-30 w-72 rounded-xl border border-outline p-3.5 shadow-lg pointer-events-auto"
           style={glassLightStyle}
         >
+          {inspectedFeatures.length > 1 && (
+            <div
+              data-testid="map-feature-inspector-switcher"
+              className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-outline/70 text-[11px]"
+            >
+              <span className="text-on-background/60">重叠要素穿透</span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  aria-label="上一要素"
+                  title="上一要素"
+                  onClick={() => {
+                    setShowAllInspectedProps(false);
+                    setInspectedIndex(
+                      (idx) => (idx - 1 + inspectedFeatures.length) % inspectedFeatures.length
+                    );
+                  }}
+                  className="w-5 h-5 rounded flex items-center justify-center bg-on-background/5 hover:bg-on-background/10 text-on-background/70 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" strokeWidth={1.5} />
+                </button>
+                <span className="font-mono tabular-nums text-on-background/85 px-1">
+                  {inspectedIndex + 1} / {inspectedFeatures.length}
+                </span>
+                <button
+                  type="button"
+                  aria-label="下一要素"
+                  title="下一要素"
+                  onClick={() => {
+                    setShowAllInspectedProps(false);
+                    setInspectedIndex((idx) => (idx + 1) % inspectedFeatures.length);
+                  }}
+                  className="w-5 h-5 rounded flex items-center justify-center bg-on-background/5 hover:bg-on-background/10 text-on-background/70 cursor-pointer"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.5} />
+                </button>
+              </div>
+            </div>
+          )}
           <div className="flex items-start justify-between gap-2 pb-2 border-b border-outline">
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
                 <span
                   className="w-2.5 h-2.5 rounded-full shrink-0"
-                  style={{ backgroundColor: inspectedFeature.accentHex }}
+                  style={{ backgroundColor: activeInspectedFeature.accentHex }}
                 />
                 <span className="text-xs font-medium text-on-background/60 truncate">
-                  {inspectedFeature.roleLabel}
+                  {activeInspectedFeature.roleLabel}
                 </span>
               </div>
-              <div className="text-xs font-semibold text-on-background mt-0.5 truncate" title={inspectedFeature.layerName}>
-                {inspectedFeature.layerName}
+              <div className="text-xs font-semibold text-on-background mt-0.5 truncate" title={activeInspectedFeature.layerName}>
+                {activeInspectedFeature.layerName}
               </div>
             </div>
             <button
               type="button"
               aria-label="关闭要素属性卡"
-              onClick={() => setInspectedFeature(null)}
+              onClick={() => {
+                setInspectedFeatures([]);
+                setInspectedIndex(0);
+                setShowAllInspectedProps(false);
+              }}
               className="w-6 h-6 rounded-md flex items-center justify-center bg-on-background/5 hover:bg-on-background/10 text-on-background/60 cursor-pointer shrink-0"
             >
               <X className="w-3.5 h-3.5" strokeWidth={1.5} />
@@ -858,24 +989,76 @@ const OpenLayersMap: React.FC<OpenLayersMapProps> = ({
           <div className="mt-2 space-y-1.5 text-xs">
             <div className="flex items-center justify-between gap-2">
               <span className="text-on-background/55">几何类型</span>
-              <span className="font-mono text-on-background/85">{inspectedFeature.geometryType}</span>
+              <span className="font-mono text-on-background/85">{activeInspectedFeature.geometryType}</span>
             </div>
-            {inspectedFeature.measurementLabel && (
+            {activeInspectedFeature.authoritativeAreaLabel && (
               <div className="flex items-center justify-between gap-2">
-                <span className="text-on-background/55">测地量算</span>
-                <span className="font-mono tabular-nums font-medium text-primary-container">
-                  {inspectedFeature.measurementLabel}
+                <span className="text-primary-container font-medium shrink-0">
+                  PostGIS 权威面积
+                  {activeInspectedFeature.authoritativeAreaFieldLabel &&
+                  activeInspectedFeature.authoritativeAreaFieldLabel !== '要素面积'
+                    ? `（${activeInspectedFeature.authoritativeAreaFieldLabel}）`
+                    : ''}
+                </span>
+                <span className="font-mono tabular-nums font-medium text-primary-container text-right">
+                  {activeInspectedFeature.authoritativeAreaLabel}
                 </span>
               </div>
             )}
-            {inspectedFeature.properties.length > 0 && (
-              <div className="pt-1.5 mt-1.5 border-t border-outline/60 space-y-1 max-h-36 overflow-y-auto no-scrollbar">
-                {inspectedFeature.properties.map(([k, v]) => (
-                  <div key={k} className="flex items-start justify-between gap-2">
-                    <span className="text-on-background/50 shrink-0 max-w-[100px] truncate" title={k}>{k}</span>
-                    <span className="text-on-background/85 text-right break-all">{v}</span>
-                  </div>
-                ))}
+            {activeInspectedFeature.measurementLabel && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-on-background/55 shrink-0">
+                  {activeInspectedFeature.measurementKind === 'length'
+                    ? '前端球面估算长度'
+                    : '前端球面估算面积'}
+                </span>
+                <span
+                  className={
+                    activeInspectedFeature.authoritativeAreaLabel
+                      ? 'font-mono tabular-nums text-on-background/65 text-right'
+                      : 'font-mono tabular-nums font-medium text-primary-container text-right'
+                  }
+                >
+                  {activeInspectedFeature.measurementLabel}
+                </span>
+              </div>
+            )}
+            {visibleInspectedProps.length > 0 && (
+              <div className="pt-1.5 mt-1.5 border-t border-outline/60 space-y-1">
+                <div
+                  className={
+                    showAllInspectedProps
+                      ? 'space-y-1 max-h-56 overflow-y-auto no-scrollbar'
+                      : 'space-y-1 max-h-36 overflow-y-auto no-scrollbar'
+                  }
+                >
+                  {visibleInspectedProps.map(([k, v]) => (
+                    <div key={k} className="flex items-start justify-between gap-2">
+                      <span className="text-on-background/50 shrink-0 max-w-[108px] truncate" title={k}>{k}</span>
+                      <span className="text-on-background/85 text-right break-all">{v}</span>
+                    </div>
+                  ))}
+                </div>
+                {hasOverflowInspectedProps && (
+                  <button
+                    type="button"
+                    data-testid="map-feature-inspector-toggle-props"
+                    onClick={() => setShowAllInspectedProps((prev) => !prev)}
+                    className="w-full pt-1 flex items-center justify-center gap-1 text-[11px] font-medium text-primary-container hover:text-primary-container/80 cursor-pointer"
+                  >
+                    {showAllInspectedProps ? (
+                      <>
+                        <span>收起</span>
+                        <ChevronUp className="w-3.5 h-3.5" strokeWidth={1.5} />
+                      </>
+                    ) : (
+                      <>
+                        <span>展开全部属性 ({activeInspectedFeature.properties.length})</span>
+                        <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.5} />
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
             )}
           </div>

@@ -17,10 +17,11 @@ import {
   Ruler,
   FileDown,
   MapPin,
+  X,
 } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { glassLightStyle, glassStyle } from '../../lib/glass';
-import { exportBrowserUserLayersGeoJson } from '../../gis/browserBridge';
+import { exportBrowserUserLayersGeoJson, getBrowserMapContext } from '../../gis/browserBridge';
 import { buildComplianceReportMarkdown, downloadTextFile } from './exportComplianceReport';
 import { formatComplianceArea } from './projectComplianceReview';
 import type {
@@ -80,6 +81,51 @@ const renderStepIcon = (status: ComplianceStepState) => {
   }
 };
 
+export type GeoJsonExportAttemptResult =
+  | { ok: true; featureCollection: Record<string, unknown>; featureCount: number }
+  | { ok: false; notice: string };
+
+export const resolveGeoJsonExportAttempt = (
+  exportableLayerRefs: string[],
+  totalModelLayerCount: number,
+  getMapContext = getBrowserMapContext,
+  exportLayers = exportBrowserUserLayersGeoJson,
+): GeoJsonExportAttemptResult => {
+  const mapContext = getMapContext();
+  if (mapContext?.dimension === '3d') {
+    return {
+      ok: false,
+      notice: '当前为 3D 地球模式，暂不支持导出 GeoJSON，请切换至 2D 地图模式后再导出。',
+    };
+  }
+  if (exportableLayerRefs.length === 0) {
+    return {
+      ok: false,
+      notice:
+        totalModelLayerCount > 0
+          ? '当前审查图层来自历史记录，尚未加载到 2D 地图画布，请重新渲染后再导出 GeoJSON。'
+          : '当前没有可导出的审查矢量图层。',
+    };
+  }
+  const fc = exportLayers(exportableLayerRefs);
+  if (!fc) {
+    return {
+      ok: false,
+      notice: '当前地图视图暂不支持导出 GeoJSON，请确认已切换到 2D 地图模式并等待图层就绪。',
+    };
+  }
+  const features = Array.isArray((fc as { features?: unknown[] }).features)
+    ? (fc as { features: unknown[] }).features
+    : [];
+  if (features.length === 0) {
+    return {
+      ok: false,
+      notice: '未找到可导出的矢量要素，请确认 2D 审查图层已加载。',
+    };
+  }
+  return { ok: true, featureCollection: fc, featureCount: features.length };
+};
+
 export const ComplianceResultPanel: React.FC<ComplianceResultPanelProps> = ({
   model,
   onClose,
@@ -91,6 +137,20 @@ export const ComplianceResultPanel: React.FC<ComplianceResultPanelProps> = ({
 }) => {
   const verdictMeta = VERDICT_CONFIG[model.verdict];
   const VerdictIcon = verdictMeta.icon;
+  const [exportNotice, setExportNotice] = React.useState<{
+    tone: 'warning' | 'success';
+    message: string;
+  } | null>(null);
+
+  React.useEffect(() => {
+    setExportNotice(null);
+  }, [model.turnId]);
+
+  React.useEffect(() => {
+    if (!exportNotice) return;
+    const timer = window.setTimeout(() => setExportNotice(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [exportNotice]);
 
   const exportableLayerRefs = model.layers
     .map((item) => item.layerRef)
@@ -105,18 +165,21 @@ export const ComplianceResultPanel: React.FC<ComplianceResultPanelProps> = ({
   };
 
   const handleExportGeoJson = () => {
-    if (exportableLayerRefs.length === 0) return;
-    const fc = exportBrowserUserLayersGeoJson(exportableLayerRefs);
-    const features = fc && Array.isArray((fc as { features?: unknown[] }).features)
-      ? (fc as { features: unknown[] }).features
-      : [];
-    if (features.length === 0) return;
+    const attempt = resolveGeoJsonExportAttempt(exportableLayerRefs, model.layers.length);
+    if ('notice' in attempt) {
+      setExportNotice({ tone: 'warning', message: attempt.notice });
+      return;
+    }
     const stamp = new Date().toISOString().slice(0, 10);
     downloadTextFile(
-      JSON.stringify(fc, null, 2),
+      JSON.stringify(attempt.featureCollection, null, 2),
       `合规审查成果图层_${stamp}.geojson`,
       'application/geo+json;charset=utf-8',
     );
+    setExportNotice({
+      tone: 'success',
+      message: `已导出 ${attempt.featureCount} 个审查矢量要素（GeoJSON）。`,
+    });
   };
 
   return (
@@ -342,7 +405,11 @@ export const ComplianceResultPanel: React.FC<ComplianceResultPanelProps> = ({
                                   </span>
                                 ) : item.rigidity === 'DEDUCTIBLE_SETBACK' ? (
                                   <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
-                                    可扣减退让
+                                    可扣减退距
+                                  </span>
+                                ) : item.rigidity === 'ADVISORY' ? (
+                                  <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30">
+                                    提示建议
                                   </span>
                                 ) : null}
                               </div>
@@ -520,28 +587,53 @@ export const ComplianceResultPanel: React.FC<ComplianceResultPanelProps> = ({
       {/* Export Footer */}
       {model.hasActivity && (
         <div
-          className="px-4 py-3 shrink-0 glass-light border-t border-outline grid grid-cols-2 gap-2"
+          className="px-4 py-3 shrink-0 glass-light border-t border-outline space-y-2"
           style={glassLightStyle}
         >
-          <button
-            type="button"
-            onClick={handleExportReport}
-            aria-label="导出合规审查报告"
-            className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium bg-primary-container/12 hover:bg-primary-container/20 text-primary-container border border-primary-container/30 transition-colors cursor-pointer"
-          >
-            <FileDown className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} />
-            <span>导出预审报告</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleExportGeoJson}
-            disabled={exportableLayerRefs.length === 0}
-            aria-label="导出审查成果 GeoJSON"
-            className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium bg-on-background/5 hover:bg-on-background/10 text-on-background/80 border border-outline transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <MapPin className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} />
-            <span>导出 GeoJSON</span>
-          </button>
+          {exportNotice && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="compliance-export-notice"
+              className={cn(
+                'flex items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-xs border leading-relaxed',
+                exportNotice.tone === 'warning'
+                  ? 'bg-amber-500/12 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                  : 'bg-emerald-500/12 border-emerald-500/30 text-emerald-700 dark:text-emerald-300',
+              )}
+            >
+              <span>{exportNotice.message}</span>
+              <button
+                type="button"
+                aria-label="关闭导出提示"
+                onClick={() => setExportNotice(null)}
+                className="shrink-0 p-0.5 rounded hover:bg-on-background/10 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" strokeWidth={1.5} />
+              </button>
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={handleExportReport}
+              aria-label="导出合规审查报告"
+              className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium bg-primary-container/12 hover:bg-primary-container/20 text-primary-container border border-primary-container/30 transition-colors cursor-pointer"
+            >
+              <FileDown className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} />
+              <span>导出预审报告</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportGeoJson}
+              disabled={exportableLayerRefs.length === 0 && model.layers.length === 0}
+              aria-label="导出审查成果 GeoJSON"
+              className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium bg-on-background/5 hover:bg-on-background/10 text-on-background/80 border border-outline transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <MapPin className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} />
+              <span>导出 GeoJSON</span>
+            </button>
+          </div>
         </div>
       )}
     </aside>

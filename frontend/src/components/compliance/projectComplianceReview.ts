@@ -4,7 +4,7 @@ import {
   classifyComplianceLayerRole,
   COMPLIANCE_LAYER_STYLES,
 } from '../../gis/complianceLayerPresets';
-import type { AgentToolItem, AgentTurnViewModel } from '../agent/types';
+import type { AgentEvidenceItem, AgentToolItem, AgentTurnViewModel } from '../agent/types';
 import type {
   ComplianceLayerBinding,
   ComplianceReviewPanelModel,
@@ -23,6 +23,16 @@ export interface ProjectComplianceReviewInput {
   userLayers?: UserVectorLayerState[];
   activeRegionName?: string | null;
   layersCleared?: boolean;
+  originalQuery?: string | null;
+}
+
+export interface ProjectedComplianceSpatialMetrics extends ComplianceSpatialMetrics {
+  boundaryBasisNotes?: string[];
+}
+
+export interface ProjectedComplianceReviewModel extends ComplianceReviewPanelModel {
+  metrics: ProjectedComplianceSpatialMetrics | null;
+  originalQuery?: string;
 }
 
 const RULE_TOOLS = new Set([
@@ -60,8 +70,30 @@ const COMPLIANCE_SIGNAL_TOOLS = new Set([
   'render_geojson_layer',
 ]);
 
-const STANDARD_CODE_REGEX = /(?:GB|DB\d+|CJJ|JTG|SL|TD|HJ|DL)(?:\/T)?\s*[\d.-]+(?:-\d{4})?/i;
+const STANDARD_CODE_REGEX =
+  /\b(?:GB|DB\d+|CJJ|JTG|SL|TD|HJ|DL|GWY|ZRB)(?:\/[A-Z]+)?(?:(?:\s+|-)(?=[A-Z0-9.-]*\d)[A-Z0-9]+(?:[.-][A-Z0-9]+)*|\d+(?:[.-][A-Z0-9]+)*)/i;
 const DISTANCE_METERS_REGEX = /(\d+(?:\.\d+)?)\s*(?:米|m\b)/gi;
+
+export const extractStandardCode = (text: string): string | undefined => {
+  const match = (text || '').match(STANDARD_CODE_REGEX);
+  return match ? match[0].trim() : undefined;
+};
+
+const asNonEmptyString = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+
+const parseAuthoritativeRigidity = (value: unknown): ConstraintRigidity | undefined => {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toUpperCase();
+  if (
+    normalized === 'HARD_VETO' ||
+    normalized === 'DEDUCTIBLE_SETBACK' ||
+    normalized === 'ADVISORY'
+  ) {
+    return normalized;
+  }
+  return undefined;
+};
 
 const extractPreferredDistanceMeters = (
   excerpt: string,
@@ -215,7 +247,7 @@ const inferRegionScope = (title: string, excerpt: string, activeRegionName?: str
     }
     return `地方标准 (DB${code})`;
   }
-  if (/GB(?:\/T)?\b|GWY|国家标准|公路安全保护条例|铁路安全管理条例|国务院|全国/i.test(combined)) {
+  if (/GB(?:\/T)?\b|GWY|ZRB|国家标准|公路安全保护条例|铁路安全管理条例|国务院|自然资源部|全国/i.test(combined)) {
     return '全国 (GB/法规)';
   }
   if (activeRegionName) return activeRegionName;
@@ -231,26 +263,75 @@ const inferParameterName = (title: string, excerpt: string): string => {
   return '安全退距 / 管控要求';
 };
 
+const HARD_VETO_TARGET_PATTERN =
+  '(?:生态保护红线|生态红线|红线|永久基本农田|饮用水(?:水)?源一级(?:保护区)?|一级保护区|自然保护区核心区|行洪区|禁止建设区|禁建区|DEMO-ECO)';
+
+const FACTUAL_NEGATED_HARD_VETO_REGEX = new RegExp(
+  `(?:(?:未曾?|并未|尚未|均未|均不|没有|不存在|不)(?:涉及|压占|占用|触及|位于|处于|落入|进入|包含|含有|含|穿越|经过|在|属于|属)|(?:无|未见|未发现|不存在))(?:任何|明显)?[^，。；,;！!？?\\n]{0,12}?${HARD_VETO_TARGET_PATTERN}(?:(?:[、及和与或]|以及)[^，。；,;！!？?\\n]{0,6}?${HARD_VETO_TARGET_PATTERN})*`,
+  'gi',
+);
+
+const HARD_VETO_KEYWORD_REGEX =
+  /生态保护红线|生态红线|永久基本农田|饮用水(?:水)?源一级(?:保护区)?|一级保护区|自然保护区核心区|行洪区|禁止建设区|禁建区|DEMO-ECO/i;
+
 export const inferConstraintRigidity = (text: string): ConstraintRigidity => {
-  if (/生态保护红线|生态红线|永久基本农田|饮用水源一级|一级保护区|禁建区|DEMO-ECO/i.test(text)) {
+  const sanitized = (text || '').replace(FACTUAL_NEGATED_HARD_VETO_REGEX, ' ');
+  if (HARD_VETO_KEYWORD_REGEX.test(sanitized)) {
     return 'HARD_VETO';
   }
-  if (/公路|高速|铁路|河道|管控带|缓冲|退距|建筑控制区|安全保护区/i.test(text)) {
+  if (/公路|高速|铁路|河道|管控带|缓冲|退距|建筑控制区|安全保护区/i.test(sanitized)) {
     return 'DEDUCTIBLE_SETBACK';
   }
   return 'ADVISORY';
 };
 
+type ConstraintDomain = 'highway' | 'railway' | 'river' | 'utility' | 'prohibition';
+
+const inferConstraintDomain = (text: string): ConstraintDomain | undefined => {
+  const sanitized = (text || '').replace(FACTUAL_NEGATED_HARD_VETO_REGEX, ' ');
+  if (HARD_VETO_KEYWORD_REGEX.test(sanitized) || /ecological_redline|farmland|core_zone/i.test(sanitized)) {
+    return 'prohibition';
+  }
+  if (/公路|高速|国道|省道|县道|乡道|highway|expressway|road/i.test(sanitized)) {
+    return 'highway';
+  }
+  if (/铁路|高铁|普铁|railway|rail/i.test(sanitized)) {
+    return 'railway';
+  }
+  if (/河道|河流|水域|蓝线|堤防|river|waterway/i.test(sanitized)) {
+    return 'river';
+  }
+  if (/管线|管道|高压|电力|pipeline|power/i.test(sanitized)) {
+    return 'utility';
+  }
+  return undefined;
+};
+
+interface BufferRecord {
+  distanceM: number;
+  geometryRef?: string;
+  sourceEvidenceId?: string;
+  constraintSubject?: string;
+  halfWidthM?: number;
+  effectiveDistanceM?: number;
+  boundaryBasis?: string;
+}
+
 const extractBufferInfo = (tools: AgentToolItem[]) => {
   const bufferTools = tools.filter((tool) => tool.toolName === 'create_buffer');
   const bufferDistancesM: number[] = [];
   const sourceEvidenceIds: string[] = [];
+  const bufferRecords: BufferRecord[] = [];
+  const boundaryBasisNotes: string[] = [];
   let hasFailedBuffer = false;
-  let boundaryBasisNote: string | undefined;
+  let hasDefaultCenterlineBuffer = false;
 
   for (const tool of bufferTools) {
     if (tool.status === 'failed') {
       hasFailedBuffer = true;
+      continue;
+    }
+    if (tool.status === 'cancelled') {
       continue;
     }
     const rawOutput = asRecord(tool.output);
@@ -261,38 +342,91 @@ const extractBufferInfo = (tools: AgentToolItem[]) => {
       asFiniteNumber(output?.distance) ??
       asFiniteNumber(args?.distance_m) ??
       asFiniteNumber(args?.distance);
-    if (dist !== undefined && dist > 0 && !bufferDistancesM.includes(dist)) {
-      bufferDistancesM.push(dist);
-    }
+    const geometryRef =
+      asNonEmptyString(output?.geometry_ref) ?? asNonEmptyString(rawOutput?.geometry_ref);
+    const evId =
+      asNonEmptyString(output?.source_evidence_id) ??
+      asNonEmptyString(args?.source_evidence_id);
+    const subject =
+      asNonEmptyString(output?.constraint_subject) ??
+      asNonEmptyString(args?.constraint_subject) ??
+      asNonEmptyString(output?.constraint_label) ??
+      asNonEmptyString(output?.label);
     const halfWidth = asFiniteNumber(output?.half_width_m) ?? asFiniteNumber(args?.half_width_m);
     const effDist = asFiniteNumber(output?.effective_distance_m);
-    if (halfWidth !== undefined && halfWidth > 0 && !boundaryBasisNote) {
-      const total = effDist ?? (dist !== undefined ? dist + halfWidth : halfWidth);
-      boundaryBasisNote = `几何基准：含中心线半幅修正 +${halfWidth} m（实际缓冲半径 ${total} m）`;
+    const boundaryBasis =
+      asNonEmptyString(output?.boundary_basis) ?? asNonEmptyString(args?.boundary_basis);
+
+    if (dist !== undefined && dist > 0) {
+      if (!bufferDistancesM.includes(dist)) {
+        bufferDistancesM.push(dist);
+      }
+      bufferRecords.push({
+        distanceM: dist,
+        geometryRef,
+        sourceEvidenceId: evId,
+        constraintSubject: subject,
+        halfWidthM: halfWidth,
+        effectiveDistanceM: effDist,
+        boundaryBasis,
+      });
     }
-    const evId =
-      (typeof output?.source_evidence_id === 'string' && output.source_evidence_id.trim()) ||
-      (typeof args?.source_evidence_id === 'string' && args.source_evidence_id.trim()) ||
-      undefined;
+
+    if (halfWidth !== undefined && halfWidth > 0) {
+      const total = effDist ?? (dist !== undefined ? dist + halfWidth : halfWidth);
+      const note = subject
+        ? `${subject}含中心线半幅修正 +${halfWidth} m（实际缓冲半径 ${total} m）`
+        : `含中心线半幅修正 +${halfWidth} m（实际缓冲半径 ${total} m）`;
+      if (!boundaryBasisNotes.includes(note)) {
+        boundaryBasisNotes.push(note);
+      }
+    } else if (boundaryBasis) {
+      const normalizedBasis = boundaryBasis.toLowerCase();
+      if (normalizedBasis === 'right_of_way_edge') {
+        const note = subject ? `${subject}按用地外缘边界起算` : '按用地外缘边界起算';
+        if (!boundaryBasisNotes.includes(note)) {
+          boundaryBasisNotes.push(note);
+        }
+      } else if (normalizedBasis === 'input_geometry_boundary') {
+        const note = subject ? `${subject}按输入几何边界起算` : '按输入几何边界起算';
+        if (!boundaryBasisNotes.includes(note)) {
+          boundaryBasisNotes.push(note);
+        }
+      } else if (dist !== undefined && dist > 0) {
+        hasDefaultCenterlineBuffer = true;
+      }
+    } else if (dist !== undefined && dist > 0) {
+      hasDefaultCenterlineBuffer = true;
+    }
+
     if (evId && !sourceEvidenceIds.includes(evId)) {
       sourceEvidenceIds.push(evId);
     }
   }
 
+  if (boundaryBasisNotes.length === 0 && hasDefaultCenterlineBuffer) {
+    boundaryBasisNotes.push('按矢量中心线起算（预审保守口径）');
+  }
+
+  const boundaryBasisNote =
+    boundaryBasisNotes.length > 0 ? `几何基准：${boundaryBasisNotes.join('；')}` : undefined;
+
   return {
     bufferDistanceM: bufferDistancesM[0],
     bufferDistancesM,
+    bufferRecords,
     sourceEvidenceId: sourceEvidenceIds[0],
     sourceEvidenceIds,
     hasFailedBuffer,
     boundaryBasisNote,
+    boundaryBasisNotes,
   };
 };
 
 const inferConstraintLabel = (
   tool: AgentToolItem,
   index: number,
-  bufferDistancesM: number[]
+  matchedBufferDistanceM?: number
 ): string => {
   const args = asRecord(tool.arguments);
   const rawOutput = asRecord(tool.output);
@@ -304,8 +438,8 @@ const inferConstraintLabel = (
       ''
   ).trim();
   if (candidateText) return candidateText;
-  if (bufferDistancesM[index] !== undefined) {
-    return `约束 ${index + 1} (${bufferDistancesM[index]}m 管控带)`;
+  if (matchedBufferDistanceM !== undefined) {
+    return `约束 ${index + 1} (${matchedBufferDistanceM}m 管控带)`;
   }
   return `空间管控约束 ${index + 1}`;
 };
@@ -313,29 +447,38 @@ const inferConstraintLabel = (
 const extractMetrics = (
   tools: AgentToolItem[],
   bufferDistanceM?: number,
-  bufferDistancesM: number[] = []
+  bufferDistancesM: number[] = [],
+  bufferRecords: BufferRecord[] = []
 ): {
   metrics: ComplianceSpatialMetrics | null;
   explicitOverlapping?: boolean;
   singleConstraintRigidity?: ConstraintRigidity;
+  authoritativeConflictRigidity?: ConstraintRigidity;
+  authoritativeHardVetoReasons: string[];
 } => {
   const overlayTools = tools.filter(
     (tool) => tool.toolName === 'spatial_overlay' && tool.status === 'succeeded'
   );
   if (overlayTools.length === 0) {
-    return { metrics: null };
+    return { metrics: null, authoritativeHardVetoReasons: [] };
   }
 
   let initialSiteAreaM2: number | undefined;
   let lastDifferenceNetM2: number | undefined;
   let lastDeductedAreaM2: number | undefined;
+  let lastDifferenceRigidity: ConstraintRigidity | undefined;
   let explicitOverlapping: boolean | undefined;
+  const usedBufferIndices = new Set<number>();
+  const authoritativeHardVetoReasons: string[] = [];
   const intersections: Array<{
     label: string;
     overlapAreaM2: number;
     overlapRatioPct?: number;
     netUsableAreaM2?: number;
     bufferDistanceM?: number;
+    sourceEvidenceId?: string;
+    explicitRigidity?: ConstraintRigidity;
+    rigidity: ConstraintRigidity;
   }> = [];
 
   for (const tool of overlayTools) {
@@ -345,6 +488,9 @@ const extractMetrics = (
     if (!output) continue;
 
     const operation = String(output.operation ?? args?.operation ?? '').toLowerCase();
+    const explicitRigidity =
+      parseAuthoritativeRigidity(output.rigidity_tier) ??
+      parseAuthoritativeRigidity(rawOutput?.rigidity_tier);
     const leftArea = asFiniteNumber(output.left_area_m2) ?? asFiniteNumber(output.site_area_m2);
     if (initialSiteAreaM2 === undefined && leftArea !== undefined && leftArea >= 0) {
       initialSiteAreaM2 = leftArea;
@@ -360,12 +506,146 @@ const extractMetrics = (
       const net = asFiniteNumber(output.net_usable_area_m2);
       if (overlap !== undefined && overlap >= 0) {
         const idx = intersections.length;
+        const rawLabel = String(
+          output.constraint_label ?? output.label ?? args?.constraint_label ?? ''
+        ).trim();
+        const candidateGeomRefs = [
+          asNonEmptyString(asRecord(args?.right)?.geometry_ref),
+          asNonEmptyString(asRecord(args?.left)?.geometry_ref),
+          asNonEmptyString(output.right_geometry_ref),
+          asNonEmptyString(output.buffer_geometry_ref),
+        ].filter((ref): ref is string => Boolean(ref));
+
+        const explicitBufferDist =
+          asFiniteNumber(output.buffer_distance_m) ?? asFiniteNumber(output.distance_m);
+        let matchedBufferIdx = -1;
+        let matchedBufferDistanceM: number | undefined;
+
+        // 1. Exact geometry_ref binding to a create_buffer output
+        if (candidateGeomRefs.length > 0) {
+          matchedBufferIdx = bufferRecords.findIndex(
+            (rec) => Boolean(rec.geometryRef && candidateGeomRefs.includes(rec.geometryRef))
+          );
+          if (matchedBufferIdx !== -1) {
+            usedBufferIndices.add(matchedBufferIdx);
+            matchedBufferDistanceM =
+              explicitBufferDist !== undefined && explicitBufferDist > 0
+                ? explicitBufferDist
+                : bufferRecords[matchedBufferIdx].distanceM;
+          }
+        }
+
+        // 2. Explicit distance on spatial_overlay output
+        if (
+          matchedBufferDistanceM === undefined &&
+          explicitBufferDist !== undefined &&
+          explicitBufferDist > 0
+        ) {
+          matchedBufferDistanceM = explicitBufferDist;
+          const byDistIdx = bufferRecords.findIndex(
+            (rec, i) => !usedBufferIndices.has(i) && Math.abs(rec.distanceM - explicitBufferDist) < 1e-6
+          );
+          if (byDistIdx !== -1) {
+            matchedBufferIdx = byDistIdx;
+            usedBufferIndices.add(byDistIdx);
+          }
+        }
+
+        // 3. Planar prohibition zones (e.g. ecological_redline) have NO buffer distance
+        const preliminaryRigidity =
+          explicitRigidity ?? (rawLabel ? inferConstraintRigidity(rawLabel) : undefined);
+        const rawDomain = rawLabel ? inferConstraintDomain(rawLabel) : undefined;
+        const categoryText = String(
+          output.constraint_category ?? output.category ?? ''
+        ).toLowerCase();
+        const isPlanarProhibition =
+          matchedBufferDistanceM === undefined &&
+          (preliminaryRigidity === 'HARD_VETO' ||
+            output.is_buffer === false ||
+            rawDomain === 'prohibition' ||
+            categoryText === 'ecological_redline' ||
+            categoryText === 'permanent_farmland');
+
+        // 4. Match remaining non-planar constraints by label meters -> subject domain -> FIFO unused buffer
+        if (matchedBufferDistanceM === undefined && !isPlanarProhibition && bufferRecords.length > 0) {
+          if (rawLabel) {
+            const labelMeters = Array.from(rawLabel.matchAll(DISTANCE_METERS_REGEX))
+              .map((m) => Number(m[1]))
+              .filter((v) => Number.isFinite(v) && v > 0);
+            if (labelMeters.length > 0) {
+              const unusedMatch = bufferRecords.findIndex(
+                (rec, i) =>
+                  !usedBufferIndices.has(i) &&
+                  labelMeters.some((m) => Math.abs(m - rec.distanceM) < 1e-6)
+              );
+              const anyMatch =
+                unusedMatch !== -1
+                  ? unusedMatch
+                  : bufferRecords.findIndex((rec) =>
+                      labelMeters.some((m) => Math.abs(m - rec.distanceM) < 1e-6)
+                    );
+              if (anyMatch !== -1) {
+                matchedBufferIdx = anyMatch;
+                usedBufferIndices.add(anyMatch);
+                matchedBufferDistanceM = bufferRecords[anyMatch].distanceM;
+              }
+            }
+          }
+
+          if (matchedBufferDistanceM === undefined && rawDomain) {
+            const domainMatch = bufferRecords.findIndex(
+              (rec, i) =>
+                !usedBufferIndices.has(i) &&
+                rec.constraintSubject &&
+                inferConstraintDomain(rec.constraintSubject) === rawDomain
+            );
+            if (domainMatch !== -1) {
+              matchedBufferIdx = domainMatch;
+              usedBufferIndices.add(domainMatch);
+              matchedBufferDistanceM = bufferRecords[domainMatch].distanceM;
+            }
+          }
+
+          if (matchedBufferDistanceM === undefined) {
+            const fifoIdx = bufferRecords.findIndex((rec, i) => {
+              if (usedBufferIndices.has(i)) return false;
+              if (rawDomain && rec.constraintSubject) {
+                const bufDomain = inferConstraintDomain(rec.constraintSubject);
+                if (bufDomain && bufDomain !== rawDomain) return false;
+              }
+              return true;
+            });
+            if (fifoIdx !== -1) {
+              matchedBufferIdx = fifoIdx;
+              usedBufferIndices.add(fifoIdx);
+              matchedBufferDistanceM = bufferRecords[fifoIdx].distanceM;
+            }
+          }
+        }
+
+        const label = inferConstraintLabel(tool, idx, matchedBufferDistanceM);
+        const resolvedRigidity = explicitRigidity ?? inferConstraintRigidity(label);
+        const matchedSourceEvidenceId =
+          asNonEmptyString(output.source_evidence_id) ??
+          (matchedBufferIdx !== -1 ? bufferRecords[matchedBufferIdx].sourceEvidenceId : undefined);
+
+        if (overlap > 0 && explicitRigidity === 'HARD_VETO') {
+          const customReason =
+            asNonEmptyString(output.hard_veto_reason) ?? asNonEmptyString(output.veto_reason);
+          if (customReason && !authoritativeHardVetoReasons.includes(customReason)) {
+            authoritativeHardVetoReasons.push(customReason);
+          }
+        }
+
         intersections.push({
-          label: inferConstraintLabel(tool, idx, bufferDistancesM),
+          label,
           overlapAreaM2: overlap,
           overlapRatioPct: ratio,
           netUsableAreaM2: net,
-          bufferDistanceM: bufferDistancesM[idx],
+          bufferDistanceM: matchedBufferDistanceM,
+          sourceEvidenceId: matchedSourceEvidenceId,
+          explicitRigidity,
+          rigidity: resolvedRigidity,
         });
       }
     } else if (operation === 'difference') {
@@ -377,6 +657,9 @@ const extractMetrics = (
       if (deducted !== undefined && deducted >= 0) {
         lastDeductedAreaM2 = deducted;
       }
+      if (explicitRigidity) {
+        lastDifferenceRigidity = explicitRigidity;
+      }
     }
   }
 
@@ -385,7 +668,7 @@ const extractMetrics = (
     intersections.length === 0 &&
     lastDifferenceNetM2 === undefined
   ) {
-    return { metrics: null, explicitOverlapping };
+    return { metrics: null, explicitOverlapping, authoritativeHardVetoReasons };
   }
 
   const singleIntersection = intersections.length === 1 ? intersections[0] : undefined;
@@ -430,9 +713,29 @@ const extractMetrics = (
           overlapAreaM2: round2(item.overlapAreaM2),
           overlapRatioPct:
             resolvedSite > 0 ? round2((item.overlapAreaM2 / resolvedSite) * 100) : item.overlapRatioPct,
-          rigidity: inferConstraintRigidity(item.label),
+          sourceEvidenceId: item.sourceEvidenceId,
+          rigidity: item.rigidity,
         }))
       : undefined;
+
+  // Authoritative backend rigidity_tier precedence on overlapping intersections
+  const overlappingIntersections = intersections.filter(
+    (item) => item.overlapAreaM2 > 0 || (intersections.length === 1 && explicitOverlapping === true)
+  );
+  let authoritativeConflictRigidity: ConstraintRigidity | undefined;
+  if (overlappingIntersections.length > 0) {
+    if (overlappingIntersections.some((item) => item.explicitRigidity === 'HARD_VETO')) {
+      authoritativeConflictRigidity = 'HARD_VETO';
+    } else if (overlappingIntersections.every((item) => item.explicitRigidity !== undefined)) {
+      authoritativeConflictRigidity = overlappingIntersections.some(
+        (item) => item.explicitRigidity === 'DEDUCTIBLE_SETBACK'
+      )
+        ? 'DEDUCTIBLE_SETBACK'
+        : 'ADVISORY';
+    }
+  } else if (intersections.length === 0 && lastDifferenceRigidity) {
+    authoritativeConflictRigidity = lastDifferenceRigidity;
+  }
 
   return {
     metrics: {
@@ -446,27 +749,94 @@ const extractMetrics = (
       constraintBreakdowns,
     },
     explicitOverlapping,
-    singleConstraintRigidity: singleIntersection
-      ? inferConstraintRigidity(singleIntersection.label)
-      : undefined,
+    singleConstraintRigidity: singleIntersection?.rigidity,
+    authoritativeConflictRigidity,
+    authoritativeHardVetoReasons,
   };
 };
 
 const extractRules = (
+  turn: AgentTurnViewModel | null | undefined,
   tools: AgentToolItem[],
   citations: Citation[],
   activeRegionName?: string | null,
   bufferDistanceM?: number,
   sourceEvidenceId?: string,
-  bufferDistancesM: number[] = []
+  bufferDistancesM: number[] = [],
+  sourceEvidenceIds: string[] = [],
+  bufferRecords: BufferRecord[] = []
 ): ComplianceRuleEvidence[] => {
   const rules: ComplianceRuleEvidence[] = [];
   const seenKeys = new Set<string>();
 
+  const ruleTools = tools.filter((tool) => RULE_TOOLS.has(tool.toolName) && tool.status === 'succeeded');
+  const docIdToEvidenceId = new Map<string, string>();
+  const ruleToolEvidenceIds: string[] = [];
+  for (const tool of ruleTools) {
+    const output = asRecord(tool.output);
+    if (!output) continue;
+    const outputEvIds = Array.isArray(output.evidence_ids)
+      ? output.evidence_ids
+          .map((id) => asNonEmptyString(id))
+          .filter((id): id is string => Boolean(id))
+      : [];
+    for (const id of outputEvIds) {
+      if (!ruleToolEvidenceIds.includes(id)) ruleToolEvidenceIds.push(id);
+    }
+    const singleEvId = asNonEmptyString(output.evidence_id);
+    if (singleEvId && !ruleToolEvidenceIds.includes(singleEvId)) {
+      ruleToolEvidenceIds.push(singleEvId);
+    }
+    const listCandidates = [output.standards, output.items, output.documents, output.results].find(
+      Array.isArray
+    ) as Array<Record<string, unknown>> | undefined;
+    if (listCandidates) {
+      listCandidates.forEach((entry, idx) => {
+        const rec = asRecord(entry);
+        if (!rec) return;
+        const docId = asNonEmptyString(rec.document_id) ?? asNonEmptyString(rec.id);
+        const evId =
+          asNonEmptyString(rec.evidence_id) ??
+          asNonEmptyString(rec.evidenceId) ??
+          outputEvIds[idx];
+        if (docId && evId && !docIdToEvidenceId.has(docId)) {
+          docIdToEvidenceId.set(docId, evId);
+        }
+        if (evId && !ruleToolEvidenceIds.includes(evId)) {
+          ruleToolEvidenceIds.push(evId);
+        }
+      });
+    }
+  }
+
+  const frozenEvidenceIds: string[] = [];
+  if (turn?.items?.length) {
+    for (const item of turn.items) {
+      if (item.kind === 'evidence_frozen') {
+        for (const id of (item as AgentEvidenceItem).evidenceIds) {
+          const clean = asNonEmptyString(id);
+          if (clean && !frozenEvidenceIds.includes(clean)) {
+            frozenEvidenceIds.push(clean);
+          }
+        }
+      }
+    }
+  }
+
+  const claimedEvidenceIds = new Set<string>();
+  const claimEvidenceId = (candidate?: string): string | undefined => {
+    if (!candidate || claimedEvidenceIds.has(candidate)) return undefined;
+    claimedEvidenceIds.add(candidate);
+    return candidate;
+  };
+
   citations.forEach((citation, index) => {
+    const citRec = asRecord(citation);
     const title = (citation.title || '未命名规范条文').trim();
     const excerpt = (citation.excerpt || '').trim();
-    const codeMatch = `${title} ${excerpt}`.match(STANDARD_CODE_REGEX);
+    const explicitCode =
+      asNonEmptyString(citRec?.standard_code) ?? asNonEmptyString(citRec?.standardCode);
+    const standardCode = explicitCode ?? extractStandardCode(`${title} ${excerpt}`);
     const isHardVetoRule = inferConstraintRigidity(`${title} ${excerpt}`) === 'HARD_VETO';
     const paramMeters = extractPreferredDistanceMeters(
       excerpt,
@@ -478,11 +848,44 @@ const extractRules = (
     if (seenKeys.has(key)) return;
     seenKeys.add(key);
 
+    const directEvId =
+      asNonEmptyString(citRec?.evidence_id) ?? asNonEmptyString(citRec?.evidenceId);
+    const docMappedEvId = citation.document_id ? docIdToEvidenceId.get(citation.document_id) : undefined;
+    const distanceMatchedBufferEvId =
+      paramMeters !== undefined
+        ? bufferRecords.find(
+            (rec) =>
+              rec.sourceEvidenceId &&
+              !claimedEvidenceIds.has(rec.sourceEvidenceId) &&
+              Math.abs(rec.distanceM - paramMeters) < 1e-6
+          )?.sourceEvidenceId
+        : undefined;
+
+    let resolvedEvidenceId: string | undefined;
+    if (directEvId) {
+      resolvedEvidenceId = directEvId;
+      claimedEvidenceIds.add(directEvId);
+    } else if (docMappedEvId) {
+      resolvedEvidenceId = docMappedEvId;
+      claimedEvidenceIds.add(docMappedEvId);
+    } else {
+      resolvedEvidenceId =
+        claimEvidenceId(distanceMatchedBufferEvId) ??
+        (index === 0 ? claimEvidenceId(sourceEvidenceId) : undefined) ??
+        claimEvidenceId(sourceEvidenceIds[index]) ??
+        claimEvidenceId(ruleToolEvidenceIds[index]) ??
+        claimEvidenceId(ruleToolEvidenceIds.find((id) => !claimedEvidenceIds.has(id))) ??
+        (ruleToolEvidenceIds.length === 0 && sourceEvidenceIds.length === 0
+          ? claimEvidenceId(frozenEvidenceIds[index])
+          : undefined) ??
+        `cit-${index + 1}`;
+    }
+
     rules.push({
-      evidenceId: index === 0 && sourceEvidenceId ? sourceEvidenceId : `cit-${index + 1}`,
+      evidenceId: resolvedEvidenceId,
       citationId: `cit-${index + 1}`,
       documentId: citation.document_id || undefined,
-      standardCode: codeMatch ? codeMatch[0].trim() : undefined,
+      standardCode,
       standardTitle: title,
       regionScope: inferRegionScope(title, excerpt, activeRegionName),
       clauseSummary: sanitizeClauseSummary(excerpt) || '已命中相关规划规范条款，点击查看完整原文。',
@@ -496,14 +899,19 @@ const extractRules = (
   }
 
   // Fallback: extract from succeeded rule tools when citations have not been published yet
-  const ruleTools = tools.filter((tool) => RULE_TOOLS.has(tool.toolName) && tool.status === 'succeeded');
   for (const tool of ruleTools) {
     const output = asRecord(tool.output);
     if (!output) continue;
 
     const evidenceIds = Array.isArray(output.evidence_ids)
-      ? output.evidence_ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      ? output.evidence_ids
+          .map((id) => asNonEmptyString(id))
+          .filter((id): id is string => Boolean(id))
       : [];
+    const singleEvId = asNonEmptyString(output.evidence_id);
+    if (singleEvId && !evidenceIds.includes(singleEvId)) {
+      evidenceIds.push(singleEvId);
+    }
     const listCandidates = [output.standards, output.items, output.documents, output.results].find(
       Array.isArray
     ) as Array<Record<string, unknown>> | undefined;
@@ -514,16 +922,16 @@ const extractRules = (
         if (!rec) return;
         const title = String(rec.title ?? rec.standard_title ?? rec.name ?? '适用标准规范').trim();
         const excerpt = String(rec.excerpt ?? rec.summary ?? rec.clause_summary ?? '').trim();
-        const docId = typeof rec.document_id === 'string' ? rec.document_id : typeof rec.id === 'string' ? rec.id : undefined;
+        const docId = asNonEmptyString(rec.document_id) ?? asNonEmptyString(rec.id);
         const evId =
-          (typeof rec.evidence_id === 'string' && rec.evidence_id) ||
-          evidenceIds[idx] ||
-          (idx === 0 && sourceEvidenceId ? sourceEvidenceId : `${tool.callId}-${idx + 1}`);
+          asNonEmptyString(rec.evidence_id) ??
+          asNonEmptyString(rec.evidenceId) ??
+          evidenceIds[idx] ??
+          (idx === 0 && sourceEvidenceId ? sourceEvidenceId : `cit-${rules.length + 1}`);
         const key = docId || evId;
         if (seenKeys.has(key)) return;
         seenKeys.add(key);
 
-        const codeMatch = `${title} ${excerpt}`.match(STANDARD_CODE_REGEX);
         const isHardVetoRule = inferConstraintRigidity(`${title} ${excerpt}`) === 'HARD_VETO';
         const paramMeters = extractPreferredDistanceMeters(
           excerpt,
@@ -536,16 +944,13 @@ const extractRules = (
           evidenceId: evId,
           documentId: docId,
           standardCode:
-            typeof rec.standard_code === 'string'
-              ? rec.standard_code
-              : codeMatch
-                ? codeMatch[0].trim()
-                : undefined,
+            asNonEmptyString(rec.standard_code) ??
+            asNonEmptyString(rec.standardCode) ??
+            extractStandardCode(`${title} ${excerpt}`),
           standardTitle: title,
           regionScope:
-            typeof rec.region_scope === 'string'
-              ? rec.region_scope
-              : inferRegionScope(title, excerpt, activeRegionName),
+            asNonEmptyString(rec.region_scope) ??
+            inferRegionScope(title, excerpt, activeRegionName),
           clauseSummary: sanitizeClauseSummary(excerpt) || '已通过知识库召回适用规范依据。',
           parameterName: inferParameterName(title, excerpt),
           parameterValueM: Number.isFinite(paramMeters) ? paramMeters : undefined,
@@ -558,6 +963,7 @@ const extractRules = (
         seenKeys.add(evId);
         rules.push({
           evidenceId: evId,
+          standardCode: extractStandardCode(queryText),
           standardTitle: queryText,
           regionScope: activeRegionName || '适用规范',
           clauseSummary: '已锁定规范证据快照，等待最终报告引用绑定。',
@@ -700,29 +1106,44 @@ export function projectComplianceReview({
   userLayers = [],
   activeRegionName,
   layersCleared = false,
-}: ProjectComplianceReviewInput): ComplianceReviewPanelModel {
+  originalQuery,
+}: ProjectComplianceReviewInput): ProjectedComplianceReviewModel {
   const tools = extractToolItems(turn);
   const steps = buildSteps(tools);
-  const { bufferDistanceM, bufferDistancesM, sourceEvidenceId, hasFailedBuffer, boundaryBasisNote } =
-    extractBufferInfo(tools);
-  const { metrics: rawMetrics, explicitOverlapping, singleConstraintRigidity } = extractMetrics(
-    tools,
+  const {
     bufferDistanceM,
-    bufferDistancesM
-  );
-  const metrics = rawMetrics
+    bufferDistancesM,
+    bufferRecords,
+    sourceEvidenceId,
+    sourceEvidenceIds,
+    hasFailedBuffer,
+    boundaryBasisNote,
+    boundaryBasisNotes,
+  } = extractBufferInfo(tools);
+  const {
+    metrics: rawMetrics,
+    explicitOverlapping,
+    singleConstraintRigidity,
+    authoritativeConflictRigidity,
+    authoritativeHardVetoReasons,
+  } = extractMetrics(tools, bufferDistanceM, bufferDistancesM, bufferRecords);
+  const metrics: ProjectedComplianceSpatialMetrics | null = rawMetrics
     ? {
         ...rawMetrics,
         ...(boundaryBasisNote ? { boundaryBasisNote } : {}),
+        ...(boundaryBasisNotes.length > 0 ? { boundaryBasisNotes } : {}),
       }
     : null;
   const rules = extractRules(
+    turn,
     tools,
     citations,
     activeRegionName,
     bufferDistanceM,
     sourceEvidenceId,
-    bufferDistancesM
+    bufferDistancesM,
+    sourceEvidenceIds,
+    bufferRecords
   );
   const layers = layersCleared && userLayers.length === 0 ? [] : extractLayers(tools, userLayers);
 
@@ -768,34 +1189,58 @@ export function projectComplianceReview({
   }
 
   const hardVetoReasons: string[] = [];
+  let rigidityTier: ConstraintRigidity | undefined;
+
   if (verdict === 'CONFLICT') {
-    const hasMultiBreakdown = Boolean(metrics?.constraintBreakdowns && metrics.constraintBreakdowns.length > 0);
-    const vetoBreakdown = metrics?.constraintBreakdowns?.some(
-      (item) => item.overlapAreaM2 > 0 && item.rigidity === 'HARD_VETO'
-    );
-    const vetoConflictLayer = layers.some(
-      (layer) =>
-        layer.role === 'overlap_conflict' &&
-        (layer.featureCount === undefined || layer.featureCount > 0) &&
-        inferConstraintRigidity(layer.label) === 'HARD_VETO'
-    );
-    const singleConstraintVeto =
-      !hasMultiBreakdown &&
-      (singleConstraintRigidity === 'HARD_VETO' ||
-        (rules.length > 0 &&
-          rules.every(
-            (rule) => inferConstraintRigidity(`${rule.standardTitle} ${rule.parameterName}`) === 'HARD_VETO'
-          )));
-    if (vetoBreakdown || vetoConflictLayer || singleConstraintVeto) {
-      hardVetoReasons.push('涉及生态保护红线 / 永久基本农田等刚性禁建区压占，原则上不得仅靠扣减面积实施建设，须依法避让或开展法定调规论证。');
+    if (authoritativeConflictRigidity) {
+      // Backend spatial_overlay rigidity_tier is authoritative
+      rigidityTier = authoritativeConflictRigidity;
+      if (authoritativeConflictRigidity === 'HARD_VETO') {
+        if (authoritativeHardVetoReasons.length > 0) {
+          hardVetoReasons.push(...authoritativeHardVetoReasons);
+        } else {
+          hardVetoReasons.push(
+            '涉及生态保护红线 / 永久基本农田 / 自然保护区核心区 / 行洪区 / 饮用水水源一级保护区等刚性禁建区压占，原则上不得仅靠扣减面积实施建设，须依法避让或开展法定调规论证。'
+          );
+        }
+      }
+    } else {
+      const hasMultiBreakdown = Boolean(
+        metrics?.constraintBreakdowns && metrics.constraintBreakdowns.length > 0
+      );
+      const vetoBreakdown = metrics?.constraintBreakdowns?.some(
+        (item) => item.overlapAreaM2 > 0 && item.rigidity === 'HARD_VETO'
+      );
+      const vetoConflictLayer = layers.some(
+        (layer) =>
+          layer.role === 'overlap_conflict' &&
+          (layer.featureCount === undefined || layer.featureCount > 0) &&
+          inferConstraintRigidity(layer.label) === 'HARD_VETO'
+      );
+      const singleConstraintVeto =
+        !hasMultiBreakdown &&
+        (singleConstraintRigidity === 'HARD_VETO' ||
+          (rules.length > 0 &&
+            rules.every(
+              (rule) =>
+                inferConstraintRigidity(`${rule.standardTitle} ${rule.parameterName}`) ===
+                'HARD_VETO'
+            )));
+      if (vetoBreakdown || vetoConflictLayer || singleConstraintVeto) {
+        hardVetoReasons.push(
+          '涉及生态保护红线 / 永久基本农田 / 自然保护区核心区 / 行洪区 / 饮用水水源一级保护区等刚性禁建区压占，原则上不得仅靠扣减面积实施建设，须依法避让或开展法定调规论证。'
+        );
+        rigidityTier = 'HARD_VETO';
+      } else {
+        rigidityTier = 'DEDUCTIBLE_SETBACK';
+      }
     }
   }
-  const rigidityTier: ConstraintRigidity | undefined =
-    verdict === 'CONFLICT'
-      ? hardVetoReasons.length > 0
-        ? 'HARD_VETO'
-        : 'DEDUCTIBLE_SETBACK'
-      : undefined;
+
+  const resolvedOriginalQuery =
+    asNonEmptyString(originalQuery) ??
+    asNonEmptyString(asRecord(turn)?.originalQuery) ??
+    asNonEmptyString(asRecord(turn)?.userQuery);
 
   return {
     turnId: turn?.turnId ?? 'idle',
@@ -804,6 +1249,7 @@ export function projectComplianceReview({
     rigidityTier,
     hardVetoReasons: hardVetoReasons.length > 0 ? hardVetoReasons : undefined,
     activeRegionName: activeRegionName || undefined,
+    originalQuery: resolvedOriginalQuery,
     hasActivity,
     steps,
     rules,
