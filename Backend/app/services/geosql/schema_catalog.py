@@ -30,6 +30,8 @@ DEFAULT_GEOSQL_CATALOG: dict[str, GeoTableSchema] = {
                 "category",
                 "name",
                 "road_class",
+                "feature_grade",
+                "half_width_m",
                 "source_dataset",
                 "geometry",
                 "created_at",
@@ -43,6 +45,8 @@ DEFAULT_GEOSQL_CATALOG: dict[str, GeoTableSchema] = {
                 "category",
                 "name",
                 "road_class",
+                "feature_grade",
+                "half_width_m",
                 "source_dataset",
                 "created_at",
             }

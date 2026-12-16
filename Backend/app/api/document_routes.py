@@ -384,20 +384,16 @@ async def download_document_by_id(
 _CATALOG_FALLBACK_EPOCH = datetime(2025, 1, 1, tzinfo=timezone.utc)
 
 
-async def _list_mysql_catalog_standards(
+async def _load_mysql_catalog_standards(
     *,
-    offset: int,
-    limit: int,
     asset_service: DocumentAssetService,
-) -> dict[str, Any]:
+) -> list[dict[str, Any]]:
     from sqlalchemy import text
     from app.core.database import db_manager
 
     if not db_manager.mysql_sessionmaker:
-        return {"total": 0, "documents": []}
+        return []
 
-    safe_offset = max(0, int(offset))
-    safe_limit = max(0, min(100, int(limit)))
     try:
         available = await asset_service.get_metadata_columns()
         desired_cols = [
@@ -407,6 +403,8 @@ async def _list_mysql_catalog_standards(
             "document_type",
             "standard_status",
             "release_unit",
+            "application_scope",
+            "keyword",
             "minio_object_name",
             "asset_status",
             "file_size_bytes",
@@ -415,14 +413,9 @@ async def _list_mysql_catalog_standards(
         ]
         select_cols = [c for c in desired_cols if c in available]
         if "standard_id" not in select_cols:
-            return {"total": 0, "documents": []}
+            return []
 
         async with db_manager.get_mysql_session() as session:
-            total = int(
-                (await session.execute(text("SELECT COUNT(*) FROM geoai_metadata"))).scalar_one()
-            )
-            if safe_limit == 0 or safe_offset >= total:
-                return {"total": total, "documents": []}
             rows = (
                 await session.execute(
                     text(
@@ -430,17 +423,15 @@ async def _list_mysql_catalog_standards(
                         SELECT {', '.join(select_cols)}
                         FROM geoai_metadata
                         ORDER BY standard_id DESC
-                        LIMIT :limit OFFSET :offset
                         """
-                    ),
-                    {"limit": safe_limit, "offset": safe_offset},
+                    )
                 )
             ).mappings().all()
     except Exception as exc:
         logger.warning("Failed to list MySQL geoai_metadata catalog: %s", exc)
-        return {"total": 0, "documents": []}
+        return []
 
-    docs = []
+    docs: list[dict[str, Any]] = []
     for row in rows:
         sid = str(row.get("standard_id") or "").strip()
         if not sid:
@@ -466,7 +457,11 @@ async def _list_mysql_catalog_standards(
                 "last_error": None,
                 "metadata": {
                     "standard_code": code,
+                    "chinese_name": row.get("chinese_name"),
+                    "document_name": title,
+                    "category": row.get("document_type"),
                     "document_type": row.get("document_type"),
+                    "application_scope": row.get("application_scope"),
                     "standard_status": row.get("standard_status"),
                     "release_unit": row.get("release_unit"),
                 },
@@ -477,7 +472,202 @@ async def _list_mysql_catalog_standards(
                 "download_available": can_download,
             }
         )
-    return {"total": total, "documents": docs}
+    return docs
+
+
+async def _load_pg_policy_chunks_catalog() -> list[dict[str, Any]]:
+    from sqlalchemy import text
+    from app.core.database import db_manager
+
+    if not db_manager.postgres_sessionmaker:
+        return []
+
+    sql = text(
+        """
+        SELECT
+            BTRIM(standard_code) AS standard_code,
+            COUNT(*)::int AS chunk_count,
+            MIN(NULLIF(BTRIM(chinese_name), '')) AS chinese_name,
+            MIN(NULLIF(BTRIM(document_name), '')) AS document_name,
+            MIN(NULLIF(BTRIM(category), '')) AS category,
+            MIN(NULLIF(BTRIM(application_scope), '')) AS application_scope,
+            MIN(NULLIF(BTRIM(standard_status), '')) AS standard_status,
+            MIN(NULLIF(BTRIM(release_unit), '')) AS release_unit
+        FROM policy_chunks
+        WHERE NULLIF(BTRIM(standard_code), '') IS NOT NULL
+        GROUP BY BTRIM(standard_code)
+        ORDER BY BTRIM(standard_code) ASC
+        """
+    )
+    try:
+        async with db_manager.get_postgres_session() as session:
+            rows = (await session.execute(sql)).mappings().all()
+        return [dict(r) for r in rows]
+    except Exception as exc:
+        logger.warning("Failed to aggregate PostgreSQL policy_chunks catalog: %s", exc)
+        return []
+
+
+def _merge_standard_catalogs(
+    *,
+    mysql_docs: list[dict[str, Any]],
+    pg_chunk_rows: list[dict[str, Any]],
+    asset_service: DocumentAssetService,
+) -> list[dict[str, Any]]:
+    pg_by_key: dict[str, dict[str, Any]] = {}
+    for row in pg_chunk_rows:
+        code = str(row.get("standard_code") or "").strip()
+        if not code:
+            continue
+        std_key = asset_service.normalize_standard_code(code) or code.lower()
+        chunk_count = int(row.get("chunk_count") or 0)
+        existing = pg_by_key.get(std_key)
+        if existing is None:
+            pg_by_key[std_key] = {
+                "standard_code": code,
+                "chunk_count": chunk_count,
+                "chinese_name": str(row.get("chinese_name") or "").strip() or None,
+                "document_name": str(row.get("document_name") or "").strip() or None,
+                "category": str(row.get("category") or "").strip() or None,
+                "application_scope": str(row.get("application_scope") or "").strip() or None,
+                "standard_status": str(row.get("standard_status") or "").strip() or None,
+                "release_unit": str(row.get("release_unit") or "").strip() or None,
+            }
+        else:
+            existing["chunk_count"] = int(existing["chunk_count"]) + chunk_count
+            for field in ("chinese_name", "document_name", "category", "application_scope", "standard_status", "release_unit"):
+                if not existing.get(field) and row.get(field):
+                    existing[field] = str(row[field]).strip() or None
+
+    matched_pg_keys: set[str] = set()
+    merged_mysql_docs: list[dict[str, Any]] = []
+    for doc in mysql_docs:
+        doc_copy = {**doc, "metadata": dict(doc.get("metadata") or {})}
+        meta = doc_copy["metadata"]
+        code = str(meta.get("standard_code") or "").strip()
+        std_key = asset_service.normalize_standard_code(code) if code else ""
+        if std_key and std_key in pg_by_key:
+            matched_pg_keys.add(std_key)
+            pg_info = pg_by_key[std_key]
+            doc_copy["chunk_count"] = int(pg_info["chunk_count"])
+            for field in ("document_name", "chinese_name", "category", "application_scope", "standard_status", "release_unit"):
+                if not meta.get(field) and pg_info.get(field):
+                    meta[field] = pg_info[field]
+            if not meta.get("document_type") and pg_info.get("category"):
+                meta["document_type"] = pg_info["category"]
+        merged_mysql_docs.append(doc_copy)
+
+    pg_only_docs: list[dict[str, Any]] = []
+    for std_key, pg_info in pg_by_key.items():
+        if std_key in matched_pg_keys:
+            continue
+        code = str(pg_info["standard_code"]).strip()
+        namespaced_id = f"std:{code}"
+        doc_name = str(pg_info.get("document_name") or "").strip()
+        cn_name = str(pg_info.get("chinese_name") or "").strip()
+        if cn_name and (not doc_name or doc_name.lower().endswith((".zip", ".pdf"))):
+            title = cn_name
+        else:
+            title = doc_name or cn_name or code
+        category = pg_info.get("category")
+        pg_only_docs.append(
+            {
+                "id": namespaced_id,
+                "title": title,
+                "filename": code,
+                "file_type": "pdf",
+                "file_size": 0,
+                "mime_type": "application/pdf",
+                "sha256": "",
+                "index_status": "indexed",
+                "last_error": None,
+                "metadata": {
+                    "standard_code": code,
+                    "document_name": doc_name or title,
+                    "chinese_name": cn_name or None,
+                    "category": category,
+                    "document_type": category or "法规规范",
+                    "application_scope": pg_info.get("application_scope"),
+                    "standard_status": pg_info.get("standard_status"),
+                    "release_unit": pg_info.get("release_unit"),
+                    "source": "policy_chunks",
+                },
+                "chunk_count": int(pg_info["chunk_count"]),
+                "created_at": _CATALOG_FALLBACK_EPOCH,
+                "updated_at": _CATALOG_FALLBACK_EPOCH,
+                "download_url": None,
+                "download_available": False,
+            }
+        )
+
+    return pg_only_docs + merged_mysql_docs
+
+
+def _document_matches_query(
+    doc: dict[str, Any],
+    query: str,
+    *,
+    asset_service: DocumentAssetService,
+) -> bool:
+    q_lower = query.strip().lower()
+    if not q_lower:
+        return True
+    meta = _json_mapping(doc.get("metadata"))
+    custom_fields = _json_mapping(meta.get("custom_fields"))
+    haystacks = [
+        doc.get("title"),
+        doc.get("filename"),
+        meta.get("document_name"),
+        meta.get("chinese_name"),
+        meta.get("standard_code"),
+        custom_fields.get("standard_code"),
+        meta.get("category"),
+        meta.get("document_type"),
+        meta.get("application_scope"),
+        meta.get("release_unit"),
+        meta.get("description"),
+    ]
+    for field_val in haystacks:
+        if field_val is not None and q_lower in str(field_val).lower():
+            return True
+    q_norm_code = asset_service.normalize_standard_code(query)
+    if len(q_norm_code) >= 3:
+        for code_val in (
+            meta.get("standard_code"),
+            custom_fields.get("standard_code"),
+            doc.get("filename"),
+        ):
+            if code_val and q_norm_code in asset_service.normalize_standard_code(str(code_val)):
+                return True
+    return False
+
+
+async def _list_mysql_catalog_standards(
+    *,
+    offset: int,
+    limit: int,
+    asset_service: DocumentAssetService,
+) -> dict[str, Any]:
+    all_docs = await _load_mysql_catalog_standards(asset_service=asset_service)
+    safe_offset = max(0, int(offset))
+    safe_limit = max(0, min(100, int(limit)))
+    return {
+        "total": len(all_docs),
+        "documents": all_docs[safe_offset : safe_offset + safe_limit],
+    }
+
+
+async def _list_merged_catalog_standards(
+    *,
+    asset_service: DocumentAssetService,
+) -> list[dict[str, Any]]:
+    mysql_docs = await _load_mysql_catalog_standards(asset_service=asset_service)
+    pg_chunk_rows = await _load_pg_policy_chunks_catalog()
+    return _merge_standard_catalogs(
+        mysql_docs=mysql_docs,
+        pg_chunk_rows=pg_chunk_rows,
+        asset_service=asset_service,
+    )
 
 
 @router.get("/list", response_model=DocumentListResponse)
@@ -485,10 +675,62 @@ async def list_documents(
     page: int = Query(1, ge=1, description="Page number."),
     page_size: int = Query(20, ge=1, le=100, description="Page size."),
     file_type: Optional[str] = Query(None, description="File type filter."),
+    q: Optional[str] = Query(
+        None,
+        description="Optional fuzzy search keyword matching filename, document_name, standard_code, category, or application_scope.",
+    ),
     repository: DocumentRepository = Depends(get_document_repository),
     asset_service: DocumentAssetService = Depends(DocumentAssetService),
     _current_user=Depends(require_authenticated_user),
 ):
+    q_clean = q.strip() if isinstance(q, str) and q.strip() else None
+    normalized_ft = file_type.lower().lstrip(".") if isinstance(file_type, str) and file_type.strip() else None
+    include_catalog = normalized_ft is None or normalized_ft == "pdf"
+
+    if q_clean is not None:
+        uploaded_docs: list[dict[str, Any]] = []
+        fetch_page = 1
+        while fetch_page <= 10:
+            pg_batch = await repository.list_documents(
+                page=fetch_page,
+                page_size=100,
+                file_type=file_type,
+            )
+            batch_rows = [
+                {
+                    **document,
+                    "download_available": bool(document.get("download_url")),
+                }
+                for document in pg_batch.get("documents", [])
+            ]
+            uploaded_docs.extend(batch_rows)
+            if not batch_rows or len(uploaded_docs) >= int(pg_batch.get("total") or 0):
+                break
+            fetch_page += 1
+
+        filtered_uploaded = [
+            doc
+            for doc in uploaded_docs
+            if _document_matches_query(doc, q_clean, asset_service=asset_service)
+        ]
+        filtered_catalog: list[dict[str, Any]] = []
+        if include_catalog:
+            merged_catalog = await _list_merged_catalog_standards(asset_service=asset_service)
+            filtered_catalog = [
+                doc
+                for doc in merged_catalog
+                if _document_matches_query(doc, q_clean, asset_service=asset_service)
+            ]
+
+        combined = filtered_uploaded + filtered_catalog
+        offset = (page - 1) * page_size
+        return {
+            "page": page,
+            "page_size": page_size,
+            "total": len(combined),
+            "documents": combined[offset : offset + page_size],
+        }
+
     pg_result = await repository.list_documents(page=page, page_size=page_size, file_type=file_type)
     pg_total = int(pg_result["total"])
     docs = [
@@ -499,20 +741,14 @@ async def list_documents(
         for document in pg_result["documents"]
     ]
 
-    normalized_ft = file_type.lower().lstrip(".") if isinstance(file_type, str) and file_type.strip() else None
-    include_catalog = normalized_ft is None or normalized_ft == "pdf"
     total = pg_total
     if include_catalog:
+        merged_catalog = await _list_merged_catalog_standards(asset_service=asset_service)
         global_offset = (page - 1) * page_size
         remaining = max(0, page_size - len(docs))
         catalog_offset = max(0, global_offset - pg_total)
-        catalog = await _list_mysql_catalog_standards(
-            offset=catalog_offset,
-            limit=remaining,
-            asset_service=asset_service,
-        )
-        total = pg_total + int(catalog["total"])
-        docs.extend(catalog["documents"])
+        total = pg_total + len(merged_catalog)
+        docs.extend(merged_catalog[catalog_offset : catalog_offset + remaining])
 
     return {
         "page": page,

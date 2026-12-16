@@ -34,16 +34,106 @@ MAX_GEOJSON_PAYLOAD_BYTES = 262144  # 256 KB
 MAX_OVERLAY_GEOMETRY_BYTES = 262144  # 256 KB
 
 
-def _escape_like_prefix(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"{escaped}%"
+def _escape_like_literal(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
+
+def _escape_like_prefix(value: str) -> str:
+    return f"{_escape_like_literal(value)}%"
+
+
+def _escape_like_suffix(value: str) -> str:
+    return f"%{_escape_like_literal(value)}"
+
+
+def _escape_like_contains(value: str) -> str:
+    return f"%{_escape_like_literal(value)}%"
+
+
+_ADMIN_SUFFIXES: tuple[str, ...] = (
+    "特别行政区",
+    "自治区",
+    "自治州",
+    "自治县",
+    "自治旗",
+    "市辖区",
+    "市区",
+    "地区",
+    "林区",
+    "特区",
+    "省",
+    "市",
+    "盟",
+    "区",
+    "县",
+    "旗",
+)
+
+_PARENT_BOUNDARY_SUFFIXES: tuple[str, ...] = (
+    "特别行政区",
+    "自治区",
+    "自治州",
+    "市辖区",
+    "地区",
+    "省",
+    "市",
+    "盟",
+)
 
 _HIERARCHICAL_REGION_SEGMENT_RE = re.compile(
     r".+?(?:特别行政区|自治区|自治州|自治县|自治旗|市辖区|市区|地区|林区|特区|省|市|盟|区|县|旗)"
 )
 _EXCLUSIVE_EDGE_BASES = frozenset({"right_of_way_edge", "input_geometry_boundary"})
 _LINE_GEOMETRY_TYPES = frozenset({"LineString", "MultiLineString"})
+
+
+def _matches_name_or_suffixed(region_name: str, token: str) -> bool:
+    if not token or token in _ADMIN_SUFFIXES:
+        return False
+    if region_name == token:
+        return True
+    if region_name.startswith(token):
+        rem = region_name[len(token):]
+        return rem in _ADMIN_SUFFIXES or rem.endswith(("自治区", "自治州", "自治县", "自治旗"))
+    return False
+
+
+def _matches_leaf_suffix(region_name: str, leaf: str) -> bool:
+    if len(leaf) < 2 or leaf in _ADMIN_SUFFIXES:
+        return False
+    if _matches_name_or_suffixed(region_name, leaf):
+        return True
+    candidate_tails = [leaf]
+    if not any(leaf.endswith(sfx) for sfx in _ADMIN_SUFFIXES):
+        candidate_tails.extend(f"{leaf}{sfx}" for sfx in _ADMIN_SUFFIXES)
+    for tail in candidate_tails:
+        if region_name.endswith(tail) and len(region_name) > len(tail):
+            prefix = region_name[:-len(tail)]
+            if any(prefix.endswith(psfx) for psfx in _PARENT_BOUNDARY_SUFFIXES):
+                return True
+    return False
+
+
+def _adcode_prefixes(rows: Sequence[Dict[str, Any]]) -> list[str]:
+    prefixes: list[str] = []
+    for pr in rows:
+        parent_code = str(pr["adcode"])
+        if parent_code.endswith("0000"):
+            prefixes.append(parent_code[:2])
+        elif parent_code.endswith("00"):
+            prefixes.append(parent_code[:4])
+        else:
+            prefixes.append(parent_code)
+    return prefixes
+
+
+def _dedupe_region_rows(rows: Sequence[Dict[str, Any]]) -> list[Dict[str, Any]]:
+    seen: dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        code = str(row["adcode"])
+        if code not in seen:
+            seen[code] = {"adcode": row["adcode"], "region_name": row["region_name"]}
+    return [seen[k] for k in sorted(seen.keys())]
 
 
 def _is_line_geometry(geom: Any) -> bool:
@@ -269,56 +359,197 @@ class SpatialService:
 
             # Hierarchical composite name normalization with full-string coverage & strict parent validation
             normalized_input = re.sub(r"\s+", "", region_name_norm)
+
+            async def _lookup_exact(name: str) -> list[Dict[str, Any]]:
+                res = (await session.execute(sql_exact, {"region_name": name})).mappings().all()
+                return _dedupe_region_rows(res)
+
+            async def _lookup_like(pattern: str) -> list[Dict[str, Any]]:
+                res = (await session.execute(sql_prefix, {"prefix": pattern})).mappings().all()
+                return _dedupe_region_rows(res)
+
+            async def _lookup_parent(name: str) -> list[Dict[str, Any]]:
+                exact = await _lookup_exact(name)
+                if exact:
+                    return exact
+                if len(name) < 2 or name in _ADMIN_SUFFIXES:
+                    return []
+                prefixed = await _lookup_like(_escape_like_prefix(name))
+                return [
+                    r for r in prefixed if _matches_name_or_suffixed(str(r["region_name"]), name)
+                ]
+
+            async def _peel_parent_chain(
+                text_val: str,
+                *,
+                require_full_consumption: bool = False,
+            ) -> tuple[list[list[Dict[str, Any]]], str]:
+                peeled: list[list[Dict[str, Any]]] = []
+                remaining = text_val
+                for _ in range(3):
+                    min_tail = 0 if require_full_consumption else 2
+                    max_head = min(len(remaining) - min_tail, 12)
+                    if max_head < 2:
+                        break
+                    matched_step = False
+                    for split_len in range(max_head, 1, -1):
+                        head = remaining[:split_len]
+                        tail = remaining[split_len:]
+                        if head in _ADMIN_SUFFIXES:
+                            continue
+                        if not require_full_consumption and len(tail) < 2:
+                            continue
+                        parent_rows = await _lookup_parent(head)
+                        if not parent_rows:
+                            continue
+                        if peeled:
+                            prev_prefixes = _adcode_prefixes(peeled[-1])
+                            compatible = [
+                                r
+                                for r in parent_rows
+                                if any(str(r["adcode"]).startswith(pfx) for pfx in prev_prefixes)
+                            ]
+                            if not compatible:
+                                raise RegionNotFoundError(
+                                    f"Administrative region '{region_name_norm}' does not exist (parent '{head}' mismatch)."
+                                )
+                            parent_rows = compatible
+                        peeled.append(parent_rows)
+                        remaining = tail
+                        matched_step = True
+                        break
+                    if not matched_step or not remaining:
+                        break
+                return peeled, remaining
+
+            async def _lookup_leaf_candidates(segments: list[str]) -> list[Dict[str, Any]]:
+                if not segments:
+                    return []
+                # 1. Try composite tails from longest (excluding full input already checked) down to single leaf
+                start_idx = 1 if len(segments) >= 2 else 0
+                for start in range(start_idx, len(segments)):
+                    tail = "".join(segments[start:])
+                    if not tail:
+                        continue
+                    exact = await _lookup_exact(tail)
+                    if exact:
+                        return exact
+                    if len(tail) >= 2 and tail not in _ADMIN_SUFFIXES:
+                        prefixed = await _lookup_like(_escape_like_prefix(tail))
+                        matched_pref = [
+                            r for r in prefixed if _matches_name_or_suffixed(str(r["region_name"]), tail)
+                        ]
+                        if matched_pref:
+                            return matched_pref
+
+                leaf = segments[-1]
+                if len(leaf) < 2 or leaf in _ADMIN_SUFFIXES:
+                    return []
+
+                # 2. Try composite city+leaf suffix LIKE (e.g. '%成都市双流区') if parent city segment exists
+                if len(segments) >= 2:
+                    city_leaf = f"{segments[-2]}{leaf}"
+                    if any(leaf.endswith(sfx) for sfx in _ADMIN_SUFFIXES):
+                        cl_rows = await _lookup_like(_escape_like_suffix(city_leaf))
+                    else:
+                        cl_rows = await _lookup_like(_escape_like_contains(city_leaf))
+                    cl_filtered = [
+                        r for r in cl_rows if _matches_leaf_suffix(str(r["region_name"]), leaf)
+                    ]
+                    if cl_filtered:
+                        return cl_filtered
+
+                # 3. Try leaf suffix / contains LIKE (e.g. '%双流区' -> '成都市双流区')
+                if any(leaf.endswith(sfx) for sfx in _ADMIN_SUFFIXES):
+                    suffix_rows = await _lookup_like(_escape_like_suffix(leaf))
+                else:
+                    suffix_rows = await _lookup_like(_escape_like_contains(leaf))
+                return [
+                    r for r in suffix_rows if _matches_leaf_suffix(str(r["region_name"]), leaf)
+                ]
+
+            def _filter_by_parent_rows(
+                candidates: list[Dict[str, Any]],
+                parent_rows: list[Dict[str, Any]],
+                parent_label: str,
+            ) -> list[Dict[str, Any]]:
+                prefixes = _adcode_prefixes(parent_rows)
+                matched = [
+                    r
+                    for r in candidates
+                    if any(str(r["adcode"]).startswith(pfx) for pfx in prefixes)
+                ]
+                if not matched:
+                    raise RegionNotFoundError(
+                        f"Administrative region '{region_name_norm}' does not exist (parent '{parent_label}' mismatch)."
+                    )
+                return matched
+
             hierarchical_segments = _HIERARCHICAL_REGION_SEGMENT_RE.findall(normalized_input)
             if len(hierarchical_segments) >= 2 and "".join(hierarchical_segments) == normalized_input:
-                leaf_name = hierarchical_segments[-1]
                 parent_names = hierarchical_segments[:-1]
-                leaf_rows = (
-                    await session.execute(sql_exact, {"region_name": leaf_name})
-                ).mappings().all()
-                if not leaf_rows:
-                    leaf_rows = (
-                        await session.execute(sql_prefix, {"prefix": _escape_like_prefix(leaf_name)})
-                    ).mappings().all()
+                leaf_rows = await _lookup_leaf_candidates(hierarchical_segments)
 
                 if leaf_rows:
                     filtered = list(leaf_rows)
                     for parent_name in parent_names:
-                        parent_rows = (
-                            await session.execute(sql_exact, {"region_name": parent_name})
-                        ).mappings().all()
+                        parent_rows = await _lookup_parent(parent_name)
                         if not parent_rows:
-                            parent_rows = (
-                                await session.execute(
-                                    sql_prefix,
-                                    {"prefix": _escape_like_prefix(parent_name)},
-                                )
-                            ).mappings().all()
-                        if not parent_rows:
+                            # Support mixed shorthand parent like "四川成都市" inside "四川成都市双流区"
+                            sub_chain, sub_rem = await _peel_parent_chain(
+                                parent_name,
+                                require_full_consumption=True,
+                            )
+                            if sub_chain and not sub_rem:
+                                for sub_rows in sub_chain:
+                                    filtered = _filter_by_parent_rows(filtered, sub_rows, parent_name)
+                                continue
+                            # Allow composite stored name prefix match only if the candidate itself embeds parent_name
+                            embedded = [
+                                r
+                                for r in filtered
+                                if str(r["region_name"]).startswith(parent_name)
+                            ]
+                            if embedded:
+                                filtered = embedded
+                                continue
                             raise RegionNotFoundError(
                                 f"Administrative region '{region_name_norm}' does not exist (unknown parent '{parent_name}')."
                             )
-                        parent_prefixes: list[str] = []
-                        for pr in parent_rows:
-                            parent_code = str(pr["adcode"])
-                            if parent_code.endswith("0000"):
-                                parent_prefixes.append(parent_code[:2])
-                            elif parent_code.endswith("00"):
-                                parent_prefixes.append(parent_code[:4])
-                            else:
-                                parent_prefixes.append(parent_code)
-                        filtered = [
-                            r
-                            for r in filtered
-                            if any(str(r["adcode"]).startswith(pfx) for pfx in parent_prefixes)
-                        ]
-                        if not filtered:
-                            raise RegionNotFoundError(
-                                f"Administrative region '{region_name_norm}' does not exist (parent '{parent_name}' mismatch)."
-                            )
+                        filtered = _filter_by_parent_rows(filtered, parent_rows, parent_name)
                     if len(filtered) == 1:
                         return {"adcode": filtered[0]["adcode"], "region_name": filtered[0]["region_name"]}
                     candidates = [{"adcode": r["adcode"], "region_name": r["region_name"]} for r in filtered]
+                    raise RegionAmbiguityError(region_name_norm, candidates)
+
+            # Shorthand / suffix-less composite names (e.g. "四川成都双流", "成都双流", "四川省成都双流区")
+            peeled_parents, remaining_leaf = await _peel_parent_chain(
+                normalized_input,
+                require_full_consumption=False,
+            )
+            if peeled_parents and len(remaining_leaf) >= 2:
+                leaf_rows = await _lookup_leaf_candidates([remaining_leaf])
+                if leaf_rows:
+                    filtered = list(leaf_rows)
+                    for idx, parent_rows in enumerate(peeled_parents):
+                        filtered = _filter_by_parent_rows(
+                            filtered,
+                            parent_rows,
+                            str(parent_rows[0]["region_name"]) if parent_rows else f"parent_{idx}",
+                        )
+                    if len(filtered) == 1:
+                        return {"adcode": filtered[0]["adcode"], "region_name": filtered[0]["region_name"]}
+                    candidates = [{"adcode": r["adcode"], "region_name": r["region_name"]} for r in filtered]
+                    raise RegionAmbiguityError(region_name_norm, candidates)
+                raise RegionNotFoundError(f"Administrative region '{region_name_norm}' does not exist.")
+
+            # Single leaf suffix match for composite stored names (e.g. "双流区" / "双流" -> "成都市双流区")
+            if len(normalized_input) >= 2 and normalized_input not in _ADMIN_SUFFIXES:
+                leaf_rows = await _lookup_leaf_candidates([normalized_input])
+                if len(leaf_rows) == 1:
+                    return {"adcode": leaf_rows[0]["adcode"], "region_name": leaf_rows[0]["region_name"]}
+                if len(leaf_rows) > 1:
+                    candidates = [{"adcode": r["adcode"], "region_name": r["region_name"]} for r in leaf_rows]
                     raise RegionAmbiguityError(region_name_norm, candidates)
 
             raise RegionNotFoundError(f"Administrative region '{region_name_norm}' does not exist.")

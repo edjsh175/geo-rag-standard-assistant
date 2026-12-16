@@ -7,9 +7,15 @@ from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any, Callable, Mapping
 
+from pydantic import ValidationError
+
 from app.services.agent.evidence import EvidenceLedger
 from app.services.agent.geometry_store import GeometryRefStore
-from app.services.agent.parameter_grounding import verify_distance_grounded_in_evidence
+from app.services.agent.parameter_grounding import (
+    normalize_constraint_subject,
+    normalize_feature_grade,
+    verify_distance_grounded_in_evidence,
+)
 from app.services.agent.tool_policy import (
     ToolExecutionContext,
     ToolPolicy,
@@ -21,6 +27,121 @@ from app.models.search_models import MetadataFilter, SpatialFilter
 from app.services.rag.contracts import RetrievalPort, RetrievalQuery, StandardScopeConstraint
 from app.services.standard_applicability import StandardApplicabilityService
 from app.services.spatial_service import RegionAmbiguityError, RegionNotFoundError
+
+
+_VALID_RIGIDITY_TIERS = frozenset({"HARD_VETO", "DEDUCTIBLE_SETBACK", "ADVISORY"})
+
+_POLYGON_PROHIBITION_SUBJECTS = frozenset(
+    {
+        "ecological_redline",
+        "permanent_farmland",
+        "nature_reserve",
+    }
+)
+
+_HARD_VETO_KEYWORDS: tuple[str, ...] = (
+    "生态保护红线",
+    "生态红线",
+    "永久基本农田",
+    "基本农田",
+    "自然保护区核心区",
+    "一级水源保护区",
+    "饮用水水源一级保护区",
+    "核心保护区",
+    "ecological_redline",
+    "permanent_farmland",
+    "nature_reserve_core",
+    "water_source_primary",
+)
+
+_DEDUCTIBLE_SETBACK_CATEGORIES = frozenset(
+    {
+        "buffer_zone",
+        "highway",
+        "expressway",
+        "national",
+        "provincial",
+        "county",
+        "township",
+        "railway",
+        "hsr",
+        "river",
+        "canal",
+        "lake",
+        "pipeline",
+        "power_line",
+        "water_source",
+    }
+)
+
+_DEDUCTIBLE_SETBACK_KEYWORDS: tuple[str, ...] = (
+    "管控带",
+    "控制区",
+    "退距",
+    "缓冲",
+    "护堤地",
+    "保护区",
+    "高速",
+    "国道",
+    "省道",
+    "县道",
+    "乡道",
+    "公路",
+    "铁路",
+    "高铁",
+    "河道",
+    "堤防",
+    "渠道",
+    "管线",
+    "管道",
+    "电力线",
+    "高压线",
+)
+
+
+def _is_polygon_geometry(geom: Any) -> bool:
+    if not isinstance(geom, Mapping):
+        return False
+    gtype = geom.get("type")
+    if gtype in {"Polygon", "MultiPolygon"}:
+        return True
+    if gtype == "GeometryCollection":
+        geoms = geom.get("geometries")
+        return (
+            isinstance(geoms, list)
+            and len(geoms) > 0
+            and all(_is_polygon_geometry(item) for item in geoms)
+        )
+    return False
+
+
+def _count_geojson_coords(coords: Any) -> int:
+    if not isinstance(coords, (list, tuple)) or not coords:
+        return 0
+    first = coords[0]
+    if isinstance(first, (int, float)) and not isinstance(first, bool):
+        return 1
+    return sum(_count_geojson_coords(item) for item in coords)
+
+
+def _summarize_geojson_for_ledger(geom: Mapping[str, Any]) -> dict[str, Any]:
+    gtype = str(geom.get("type") or "Unknown")
+    summary: dict[str, Any] = {
+        "type": gtype,
+        "coordinates_omitted": True,
+    }
+    if gtype == "GeometryCollection":
+        geoms = geom.get("geometries")
+        if isinstance(geoms, list):
+            summary["geometry_count"] = len(geoms)
+            summary["vertex_count"] = sum(
+                _count_geojson_coords(item.get("coordinates"))
+                for item in geoms
+                if isinstance(item, Mapping)
+            )
+    else:
+        summary["vertex_count"] = _count_geojson_coords(geom.get("coordinates"))
+    return summary
 
 
 class ToolExecutionError(ValueError):
@@ -538,17 +659,95 @@ class ToolRuntime:
                     inferred_label = self._infer_overlay_constraint_label(call.arguments.get("right"))
                     if inferred_label and not result.get("constraint_label"):
                         result["constraint_label"] = inferred_label
+                    raw_tier = result.get("rigidity_tier")
+                    rigidity_tier = (
+                        str(raw_tier)
+                        if isinstance(raw_tier, str) and raw_tier in _VALID_RIGIDITY_TIERS
+                        else self._infer_overlay_rigidity_tier(
+                            right_operand=call.arguments.get("right"),
+                            constraint_label=result.get("constraint_label"),
+                        )
+                    )
+                    result["rigidity_tier"] = rigidity_tier
                     if isinstance(result.get("geometry"), Mapping):
+                        overlay_meta: dict[str, Any] = {
+                            "category": f"overlay_{operation}",
+                            "operation": operation,
+                            "rigidity_tier": rigidity_tier,
+                        }
+                        if result.get("constraint_label"):
+                            overlay_meta["constraint_label"] = result["constraint_label"]
+                            overlay_meta["name"] = result["constraint_label"]
+                        for metric_key in (
+                            "left_area_m2",
+                            "area_m2",
+                            "overlap_area_m2",
+                            "overlap_ratio_pct",
+                            "net_usable_area_m2",
+                            "deducted_area_m2",
+                            "is_overlapping",
+                        ):
+                            if metric_key in result and result[metric_key] is not None:
+                                overlay_meta[metric_key] = result[metric_key]
                         result["geometry_ref"] = self.geometry_store.put(
                             result["geometry"],
-                            label=inferred_label or f"overlay:{operation}",
+                            label=result.get("constraint_label") or f"overlay:{operation}",
+                            metadata=overlay_meta,
                         )
             else:
                 distance_m = float(call.arguments["distance_m"])
                 source_evidence_id = call.arguments.get("source_evidence_id")
-                effective_subject = self._infer_buffer_subject(call.arguments)
-                if self.require_buffer_evidence and source_evidence_id is None:
+
+                resolved_geoms: list[dict[str, Any]] | None = None
+                resolved_geom: dict[str, Any] | None = None
+                target_geoms_for_guard: list[dict[str, Any]] = []
+                if call.arguments.get("geometry_refs") is not None:
+                    resolved_geoms = [
+                        self._resolve_geometry_ref(str(ref))
+                        for ref in call.arguments["geometry_refs"]
+                    ]
+                    target_geoms_for_guard = resolved_geoms
+                elif call.arguments.get("geometry_ref") is not None:
+                    resolved_geom = self._resolve_geometry_ref(str(call.arguments["geometry_ref"]))
+                    target_geoms_for_guard = [resolved_geom]
+                elif call.arguments.get("geometry") is not None:
+                    inline_geom = call.arguments["geometry"]
+                    if isinstance(inline_geom, Mapping):
+                        target_geoms_for_guard = [dict(inline_geom)]
+
+                prohibition_subject = self._detect_polygon_prohibition_subject(
+                    call.arguments,
+                    target_geoms_for_guard,
+                )
+                if prohibition_subject is not None:
                     err_payload: dict[str, Any] = {
+                        "error": (
+                            f"Polygon prohibition zone '{prohibition_subject}' does not allow create_buffer; "
+                            "call spatial_overlay (intersection/difference) directly for encroachment verification."
+                        ),
+                        "error_code": "POLYGON_PROHIBITION_NO_BUFFER",
+                        "distance_m": distance_m,
+                        "constraint_subject": prohibition_subject,
+                        "recommended_tool": "spatial_overlay",
+                    }
+                    err_payload["evidence_id"] = self._record_buffer_guardrail_rejection(
+                        turn_id=turn_id,
+                        call=call,
+                        error_code="POLYGON_PROHIBITION_NO_BUFFER",
+                        payload=err_payload,
+                    )
+                    return ToolObservation(
+                        tool_call_id=call.tool_call_id,
+                        tool_name=call.name,
+                        status="failed",
+                        payload=err_payload,
+                        arguments=dict(call.arguments),
+                    )
+
+                effective_subject = self._infer_buffer_subject(call.arguments)
+                effective_feature_grade = self._infer_buffer_feature_grade(call.arguments)
+                if self.require_buffer_evidence and source_evidence_id is None:
+                    err_payload = {
                         "error": "compliance_mode requires source_evidence_id for create_buffer",
                         "error_code": "MISSING_SOURCE_EVIDENCE_ID",
                         "distance_m": distance_m,
@@ -598,11 +797,17 @@ class ToolRuntime:
                         distance_m=distance_m,
                         evidence_text=source_item.text,
                         target_subject=effective_subject,
+                        feature_grade=effective_feature_grade,
                     )
                     if not grounded:
+                        mismatch_type = grounding_details.get("mismatch_type")
                         error_code = (
                             "PARAMETER_SUBJECT_MISMATCH"
-                            if grounding_details.get("mismatch_type") == "subject_clause_mismatch"
+                            if mismatch_type in {
+                                "subject_clause_mismatch",
+                                "grade_clause_mismatch",
+                                "qualifier_clause_mismatch",
+                            }
                             else "PARAMETER_NOT_GROUNDED_IN_EVIDENCE"
                         )
                         err_payload = {
@@ -616,6 +821,8 @@ class ToolRuntime:
                             "constraint_subject": effective_subject,
                             "grounding": grounding_details,
                         }
+                        if effective_feature_grade:
+                            err_payload["feature_grade"] = effective_feature_grade
                         err_payload["evidence_id"] = self._record_buffer_guardrail_rejection(
                             turn_id=turn_id,
                             call=call,
@@ -632,8 +839,13 @@ class ToolRuntime:
 
                 half_width_m = float(call.arguments.get("half_width_m") or 0.0)
                 boundary_basis = call.arguments.get("boundary_basis")
+                authoritative_half_width: float | None = None
+                half_width_strategy: str | None = None
+                if half_width_m > 0:
+                    authoritative_half_width, half_width_strategy = (
+                        self._resolve_authoritative_half_width_with_strategy(call.arguments)
+                    )
                 if self.require_buffer_evidence and half_width_m > 0:
-                    authoritative_half_width = self._resolve_authoritative_half_width(call.arguments)
                     if authoritative_half_width is None or abs(authoritative_half_width - half_width_m) > 0.5:
                         err_payload = {
                             "error": (
@@ -646,6 +858,8 @@ class ToolRuntime:
                             "authoritative_half_width_m": authoritative_half_width,
                             "constraint_subject": effective_subject,
                         }
+                        if half_width_strategy:
+                            err_payload["half_width_strategy"] = half_width_strategy
                         err_payload["evidence_id"] = self._record_buffer_guardrail_rejection(
                             turn_id=turn_id,
                             call=call,
@@ -666,18 +880,13 @@ class ToolRuntime:
                 if isinstance(boundary_basis, str) and boundary_basis.strip():
                     extra_buffer_kwargs["boundary_basis"] = boundary_basis.strip()
 
-                if call.arguments.get("geometry_refs") is not None:
-                    resolved_geoms = [
-                        self._resolve_geometry_ref(str(ref))
-                        for ref in call.arguments["geometry_refs"]
-                    ]
+                if resolved_geoms is not None:
                     buffer_output = await self.spatial_service.create_buffer(
                         geometries=resolved_geoms,
                         distance_m=distance_m,
                         **extra_buffer_kwargs,
                     )
-                elif call.arguments.get("geometry_ref") is not None:
-                    resolved_geom = self._resolve_geometry_ref(str(call.arguments["geometry_ref"]))
+                elif resolved_geom is not None:
                     buffer_output = await self.spatial_service.create_buffer(
                         geometry=resolved_geom,
                         distance_m=distance_m,
@@ -713,21 +922,31 @@ class ToolRuntime:
                         "boundary_basis": "input_geometry_boundary",
                     }
 
+                if half_width_strategy:
+                    result["half_width_strategy"] = half_width_strategy
+
                 if isinstance(result.get("geometry"), Mapping):
                     buffer_label = (
                         f"{effective_subject} {int(distance_m) if float(distance_m).is_integer() else distance_m}m 管控带"
                         if effective_subject
                         else f"管控带 ({int(distance_m) if float(distance_m).is_integer() else distance_m}m)"
                     )
+                    buffer_meta: dict[str, Any] = {
+                        "category": "buffer_zone",
+                        "name": buffer_label,
+                        "distance_m": distance_m,
+                        "rigidity_tier": "DEDUCTIBLE_SETBACK",
+                    }
+                    if effective_subject:
+                        buffer_meta["constraint_subject"] = effective_subject
+                    if effective_feature_grade:
+                        buffer_meta["feature_grade"] = effective_feature_grade
+                    if half_width_strategy:
+                        buffer_meta["half_width_strategy"] = half_width_strategy
                     result["geometry_ref"] = self.geometry_store.put(
                         result["geometry"],
                         label=buffer_label,
-                        metadata={
-                            "category": "buffer_zone",
-                            "name": buffer_label,
-                            "distance_m": distance_m,
-                            **({"constraint_subject": effective_subject} if effective_subject else {}),
-                        },
+                        metadata=buffer_meta,
                     )
 
                 if source_item is not None:
@@ -735,6 +954,8 @@ class ToolRuntime:
                     result["parameter_grounding_verified"] = True
                     if effective_subject:
                         result["constraint_subject"] = effective_subject
+                    if effective_feature_grade:
+                        result["feature_grade"] = effective_feature_grade
                     if source_item.citation_id:
                         result["source_citation_id"] = source_item.citation_id
         except _InvalidGeometryRefError as exc:
@@ -755,7 +976,7 @@ class ToolRuntime:
             source="postgis",
             observation_key=call.tool_call_id,
             title=f"PostGIS {call.name}",
-            payload=result,
+            payload=self._compact_observation_payload(result),
         )
         return ToolObservation(
             tool_call_id=call.tool_call_id,
@@ -788,7 +1009,48 @@ class ToolRuntime:
         )
         return evidence.evidence_id
 
+    def _resolve_authoritative_half_width_with_strategy(
+        self,
+        arguments: Mapping[str, Any],
+    ) -> tuple[float | None, str | None]:
+        candidate_refs = self._collect_candidate_geometry_refs(arguments)
+        values: list[float] = []
+        inherited_strategy: str | None = None
+        for ref in candidate_refs:
+            if ref not in self.geometry_store:
+                continue
+            meta = self.geometry_store.get_metadata(ref)
+            if isinstance(meta.get("half_width_strategy"), str) and meta["half_width_strategy"].strip():
+                inherited_strategy = meta["half_width_strategy"].strip()
+            raw = meta.get("half_width_m")
+            if raw is not None:
+                try:
+                    val = float(raw)
+                    if val >= 0:
+                        values.append(val)
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            road_width = meta.get("road_width_m")
+            if road_width is not None:
+                try:
+                    val = float(road_width) / 2.0
+                    if val >= 0:
+                        values.append(val)
+                except (TypeError, ValueError):
+                    continue
+        if not values:
+            return None, None
+        if len(values) > 1:
+            return max(values), "max_of_refs"
+        return values[0], inherited_strategy
+
     def _resolve_authoritative_half_width(self, arguments: Mapping[str, Any]) -> float | None:
+        val, _ = self._resolve_authoritative_half_width_with_strategy(arguments)
+        return val
+
+    @staticmethod
+    def _collect_candidate_geometry_refs(arguments: Mapping[str, Any]) -> list[str]:
         candidate_refs: list[str] = []
         if isinstance(arguments.get("geometry_ref"), str) and arguments["geometry_ref"].strip():
             candidate_refs.append(arguments["geometry_ref"].strip())
@@ -796,26 +1058,134 @@ class ToolRuntime:
             for ref in arguments["geometry_refs"]:
                 if isinstance(ref, str) and ref.strip():
                     candidate_refs.append(ref.strip())
-        for ref in candidate_refs:
+        return candidate_refs
+
+    def _detect_polygon_prohibition_subject(
+        self,
+        arguments: Mapping[str, Any],
+        target_geoms: list[dict[str, Any]],
+    ) -> str | None:
+        if not target_geoms or not any(_is_polygon_geometry(g) for g in target_geoms):
+            return None
+
+        def _match_prohibition(text_hint: Any) -> str | None:
+            raw = str(text_hint or "").strip()
+            if not raw:
+                return None
+            norm = normalize_constraint_subject(raw)
+            if norm in _POLYGON_PROHIBITION_SUBJECTS:
+                return norm
+            lowered = raw.lower()
+            if any(kw in lowered for kw in _HARD_VETO_KEYWORDS):
+                return norm or raw
+            return None
+
+        for ref in self._collect_candidate_geometry_refs(arguments):
             if ref in self.geometry_store:
                 meta = self.geometry_store.get_metadata(ref)
-                raw = meta.get("half_width_m")
-                if raw is not None:
-                    try:
-                        val = float(raw)
-                        if val >= 0:
-                            return val
-                    except (TypeError, ValueError):
-                        continue
-                road_width = meta.get("road_width_m")
-                if road_width is not None:
-                    try:
-                        val = float(road_width) / 2.0
-                        if val >= 0:
-                            return val
-                    except (TypeError, ValueError):
-                        continue
+                if meta.get("rigidity_tier") == "HARD_VETO":
+                    return (
+                        str(meta.get("category") or meta.get("constraint_subject") or meta.get("name") or "ecological_redline").strip()
+                    )
+                for key in ("category", "constraint_subject", "name"):
+                    matched = _match_prohibition(meta.get(key))
+                    if matched is not None:
+                        return matched
+
+        return _match_prohibition(arguments.get("constraint_subject"))
+
+    def _infer_buffer_feature_grade(self, arguments: Mapping[str, Any]) -> str | None:
+        for ref in self._collect_candidate_geometry_refs(arguments):
+            if ref in self.geometry_store:
+                meta = self.geometry_store.get_metadata(ref)
+                raw_grade = str(meta.get("feature_grade") or "").strip()
+                if raw_grade:
+                    return raw_grade
+                name_grade = normalize_feature_grade(meta.get("name"))
+                if name_grade:
+                    return name_grade
         return None
+
+    def _infer_overlay_rigidity_tier(
+        self,
+        *,
+        right_operand: Any,
+        constraint_label: str | None,
+    ) -> str:
+        hints: list[str] = []
+        categories: set[str] = set()
+        if isinstance(right_operand, Mapping):
+            geom_ref = right_operand.get("geometry_ref")
+            if isinstance(geom_ref, str) and geom_ref.strip() and geom_ref.strip() in self.geometry_store:
+                meta = self.geometry_store.get_metadata(geom_ref.strip())
+                explicit_tier = meta.get("rigidity_tier")
+                if isinstance(explicit_tier, str) and explicit_tier in _VALID_RIGIDITY_TIERS:
+                    return explicit_tier
+                for key in ("category", "constraint_subject", "road_class"):
+                    val = str(meta.get(key) or "").strip().lower()
+                    if val:
+                        categories.add(val)
+                        hints.append(val)
+                for key in ("name", "constraint_label"):
+                    val = str(meta.get(key) or "").strip()
+                    if val:
+                        hints.append(val)
+        if constraint_label:
+            hints.append(str(constraint_label).strip())
+
+        combined_lower = " ".join(hints).lower()
+        for hint in hints:
+            norm = normalize_constraint_subject(hint)
+            if norm in _POLYGON_PROHIBITION_SUBJECTS:
+                return "HARD_VETO"
+        if any(kw in combined_lower for kw in _HARD_VETO_KEYWORDS):
+            return "HARD_VETO"
+
+        if categories & _DEDUCTIBLE_SETBACK_CATEGORIES:
+            return "DEDUCTIBLE_SETBACK"
+        for hint in hints:
+            norm = normalize_constraint_subject(hint)
+            if norm and norm in _DEDUCTIBLE_SETBACK_CATEGORIES:
+                return "DEDUCTIBLE_SETBACK"
+        if any(kw in combined_lower for kw in _DEDUCTIBLE_SETBACK_KEYWORDS):
+            return "DEDUCTIBLE_SETBACK"
+        return "ADVISORY"
+
+    @staticmethod
+    def _compact_observation_payload(result: Any) -> Any:
+        """Build a coordinate-free compact copy of PostGIS/GeoSQL output for EvidenceLedger."""
+        if not isinstance(result, Mapping):
+            return result
+        compact: dict[str, Any] = {}
+        for key, value in result.items():
+            if key in {"geometry", "geojson"}:
+                if isinstance(value, Mapping):
+                    compact[f"{key}_summary"] = _summarize_geojson_for_ledger(value)
+                elif value is None:
+                    compact[key] = None
+                continue
+            if key in {"left", "right"} and isinstance(value, Mapping):
+                op_copy = dict(value)
+                if isinstance(op_copy.get("geometry"), Mapping):
+                    op_copy["geometry"] = _summarize_geojson_for_ledger(op_copy["geometry"])
+                compact[key] = op_copy
+                continue
+            if key == "rows" and isinstance(value, list):
+                cleaned_rows = []
+                for item in value:
+                    if isinstance(item, Mapping):
+                        row_copy = dict(item)
+                        if isinstance(row_copy.get("geometry"), Mapping):
+                            row_copy["geometry_summary"] = _summarize_geojson_for_ledger(
+                                row_copy.pop("geometry")
+                            )
+                        cleaned_rows.append(row_copy)
+                    else:
+                        cleaned_rows.append(item)
+                compact[key] = cleaned_rows
+                continue
+            compact[key] = value
+        return compact
 
     def _infer_overlay_constraint_label(self, operand: Any) -> str | None:
         if not isinstance(operand, Mapping):
@@ -830,6 +1200,8 @@ class ToolRuntime:
                 return name
             if category == "ecological_redline":
                 return "生态保护红线"
+            if category == "permanent_farmland":
+                return "永久基本农田"
             if category:
                 return category
         region = operand.get("region")
@@ -844,13 +1216,7 @@ class ToolRuntime:
         # precedence over untrusted LLM-supplied constraint_subject so prompt
         # injection / cross-grade substitution (e.g. "乡道" on an expressway
         # feature) cannot bypass clause-level parameter grounding.
-        candidate_refs: list[str] = []
-        if isinstance(arguments.get("geometry_ref"), str) and arguments["geometry_ref"].strip():
-            candidate_refs.append(arguments["geometry_ref"].strip())
-        elif isinstance(arguments.get("geometry_refs"), list):
-            for ref in arguments["geometry_refs"]:
-                if isinstance(ref, str) and ref.strip():
-                    candidate_refs.append(ref.strip())
+        candidate_refs = self._collect_candidate_geometry_refs(arguments)
         for ref in candidate_refs:
             if ref in self.geometry_store:
                 meta = self.geometry_store.get_metadata(ref)
@@ -869,16 +1235,47 @@ class ToolRuntime:
         return None
 
     async def _geosql_operation(self, *, turn_id: str, call: ToolCall) -> ToolObservation:
+        limit_clamped: int | None = None
         try:
             plan = GeoQueryPlan.model_validate(dict(call.arguments))
+            if "geometry" in plan.select_fields and plan.limit > 20:
+                plan = plan.model_copy(update={"limit": 20})
+                limit_clamped = 20
             compiled = self.geosql_compiler.compile(plan)
+        except (ValueError, ValidationError) as exc:
+            return ToolObservation(
+                tool_call_id=call.tool_call_id,
+                tool_name=call.name,
+                status="failed",
+                payload={
+                    "error": str(exc),
+                    "error_code": "GEOSQL_VALIDATION_ERROR",
+                },
+                arguments=dict(call.arguments),
+            )
+        except Exception as exc:
+            return ToolObservation(
+                tool_call_id=call.tool_call_id,
+                tool_name=call.name,
+                status="failed",
+                payload={
+                    "error": str(exc),
+                    "error_code": "GEOSQL_VALIDATION_ERROR",
+                },
+                arguments=dict(call.arguments),
+            )
+
+        try:
             rows = await self.geosql_executor.execute(compiled)
         except Exception as exc:
             return ToolObservation(
                 tool_call_id=call.tool_call_id,
                 tool_name=call.name,
                 status="failed",
-                payload={"error": str(exc)},
+                payload={
+                    "error": str(exc),
+                    "error_code": "GEOSQL_EXECUTION_ERROR",
+                },
                 arguments=dict(call.arguments),
             )
 
@@ -895,7 +1292,14 @@ class ToolRuntime:
                 label_hint = row.get("feature_code") or row.get("adcode") or len(geometries)
                 row_meta = {
                     k: row.get(k)
-                    for k in ("category", "road_class", "name", "feature_code")
+                    for k in (
+                        "category",
+                        "road_class",
+                        "feature_grade",
+                        "half_width_m",
+                        "name",
+                        "feature_code",
+                    )
                     if row.get(k) is not None
                 }
                 row_metas.append(row_meta)
@@ -914,6 +1318,8 @@ class ToolRuntime:
             "row_count": len(rows),
             "rows": row_facts,
         }
+        if limit_clamped is not None:
+            result["limit_clamped"] = limit_clamped
         if geometries:
             result["geojson"] = (
                 geometries[0]
@@ -927,10 +1333,24 @@ class ToolRuntime:
             elif len(category_vals) <= 1:
                 collection_meta: dict[str, Any] = {}
                 if row_metas:
-                    for key in ("category", "road_class", "name"):
+                    for key in ("category", "road_class", "feature_grade", "name"):
                         vals = {str(m[key]) for m in row_metas if m.get(key)}
                         if len(vals) == 1:
                             collection_meta[key] = next(iter(vals))
+                    hw_vals: list[float] = []
+                    for meta in row_metas:
+                        if meta.get("half_width_m") is not None:
+                            try:
+                                val = float(meta["half_width_m"])
+                                if val >= 0:
+                                    hw_vals.append(val)
+                            except (TypeError, ValueError):
+                                continue
+                    if len(hw_vals) == 1:
+                        collection_meta["half_width_m"] = hw_vals[0]
+                    elif len(hw_vals) > 1:
+                        collection_meta["half_width_m"] = max(hw_vals)
+                        collection_meta["half_width_strategy"] = "max_of_refs"
                 result["geometry_ref"] = self.geometry_store.put(
                     result["geojson"],
                     label=f"{plan.target_table}:collection",
@@ -942,7 +1362,7 @@ class ToolRuntime:
             source="postgis",
             observation_key=call.tool_call_id,
             title=f"GeoSQL {plan.operation} on {plan.target_table}",
-            payload=result,
+            payload=self._compact_observation_payload(result),
         )
         return ToolObservation(
             tool_call_id=call.tool_call_id,

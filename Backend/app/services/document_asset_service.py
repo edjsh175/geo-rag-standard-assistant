@@ -4,7 +4,7 @@ Document asset lookup and MinIO mapping helpers.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import logging
 import mimetypes
 from pathlib import Path
@@ -20,6 +20,32 @@ from app.models.search_models import DocumentResult
 logger = logging.getLogger(__name__)
 
 GEOAI_METADATA_TABLE = "geoai_metadata"
+STANDARD_DETAIL_MAX_CONTENT_CHARS = 40_000
+_TRUNCATION_SUFFIX = "\n\n...（后续条文已截断）"
+
+
+def _coerce_optional_datetime(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        normalized = raw.replace("/", "-")
+        try:
+            return datetime.fromisoformat(normalized)
+        except ValueError:
+            pass
+        for fmt in ("%Y-%m-%d", "%Y-%m", "%Y"):
+            try:
+                return datetime.strptime(normalized, fmt)
+            except ValueError:
+                continue
+    return None
 
 BASE_METADATA_COLUMNS = (
     "standard_id",
@@ -158,31 +184,200 @@ class DocumentAssetService:
             row = (await session.execute(sql, {"sid": int(clean_id)})).mappings().first()
         return dict(row) if row else None
 
+    async def get_policy_chunks_by_standard_code(
+        self,
+        standard_code: str,
+        *,
+        max_chars: int = STANDARD_DETAIL_MAX_CONTENT_CHARS,
+    ) -> Dict[str, Any]:
+        empty: Dict[str, Any] = {
+            "chunk_count": 0,
+            "content": "",
+            "sample_row": None,
+            "content_truncated": False,
+        }
+        clean_code = (standard_code or "").strip()
+        if not clean_code or not db_manager.postgres_sessionmaker:
+            return empty
+
+        normalized_code = self.normalize_standard_code(clean_code)
+        sql = text(
+            """
+            SELECT
+                id,
+                standard_code,
+                category,
+                document_name,
+                header_path,
+                content,
+                keyword,
+                chinese_name,
+                english_name,
+                release_date,
+                implement_date,
+                standard_status,
+                release_unit,
+                charge_unit,
+                draft_unit,
+                replace_standard,
+                application_scope
+            FROM policy_chunks
+            WHERE (
+                BTRIM(standard_code) = :standard_code
+                OR (
+                    :normalized_code <> ''
+                    AND LOWER(REGEXP_REPLACE(BTRIM(standard_code), '[^0-9A-Za-z]+', '', 'g')) = :normalized_code
+                )
+            )
+            ORDER BY id ASC
+            LIMIT 500
+            """
+        )
+        count_sql = text(
+            """
+            SELECT COUNT(*)::int AS total_count
+            FROM policy_chunks
+            WHERE (
+                BTRIM(standard_code) = :standard_code
+                OR (
+                    :normalized_code <> ''
+                    AND LOWER(REGEXP_REPLACE(BTRIM(standard_code), '[^0-9A-Za-z]+', '', 'g')) = :normalized_code
+                )
+            )
+            """
+        )
+        try:
+            async with db_manager.get_postgres_session() as session:
+                params = {
+                    "standard_code": clean_code,
+                    "normalized_code": normalized_code,
+                }
+                rows = [
+                    dict(r)
+                    for r in (await session.execute(sql, params)).mappings().all()
+                ]
+                chunk_count = len(rows)
+                if chunk_count == 500:
+                    total_res = (await session.execute(count_sql, params)).scalar_one_or_none()
+                    if isinstance(total_res, int) and total_res > chunk_count:
+                        chunk_count = total_res
+        except Exception as exc:
+            logger.warning(
+                "Failed to load policy_chunks for standard_code=%s: %s",
+                clean_code,
+                exc,
+            )
+            return empty
+
+        if not rows:
+            return empty
+
+        parts: list[str] = []
+        total_len = 0
+        truncated = False
+        safe_limit = max(256, int(max_chars))
+        for row in rows:
+            header = str(row.get("header_path") or "").strip()
+            body = str(row.get("content") or "").strip()
+            if not header and not body:
+                continue
+            if header and not body.startswith(header):
+                segment = f"【{header}】\n{body}" if body else f"【{header}】"
+            else:
+                segment = body
+            sep = "\n\n---\n\n" if parts else ""
+            addition = sep + segment
+            if total_len + len(addition) > safe_limit:
+                budget = safe_limit - total_len - len(sep) - len(_TRUNCATION_SUFFIX)
+                if budget > 0:
+                    parts.append(sep + segment[:budget].rstrip() + _TRUNCATION_SUFFIX)
+                elif not parts:
+                    head_budget = max(0, safe_limit - len(_TRUNCATION_SUFFIX))
+                    parts.append(segment[:head_budget].rstrip() + _TRUNCATION_SUFFIX)
+                else:
+                    rem = max(0, safe_limit - total_len)
+                    if rem >= len(_TRUNCATION_SUFFIX):
+                        parts.append(_TRUNCATION_SUFFIX)
+                truncated = True
+                break
+            parts.append(addition)
+            total_len += len(addition)
+
+        return {
+            "chunk_count": chunk_count,
+            "content": "".join(parts),
+            "sample_row": rows[0],
+            "content_truncated": truncated,
+        }
+
     async def get_document_detail_payload(self, doc_id: str) -> Optional[Dict[str, Any]]:
         if str(doc_id).startswith("std:"):
             sid = str(doc_id)[4:].strip()
-            metadata_row = await self.get_metadata_row_by_standard_id(sid)
-            if not metadata_row:
+            if not sid:
                 return None
-            standard_code = str(metadata_row.get("standard_code") or "").strip()
-            title = str(metadata_row.get("chinese_name") or standard_code or f"标准 {sid}").strip()
+
+            metadata_row: Optional[Dict[str, Any]] = None
+            try:
+                if sid.isdigit():
+                    metadata_row = await self.get_metadata_row_by_standard_id(sid)
+                else:
+                    metadata_row = await self.get_metadata_row_by_standard_code(sid)
+            except Exception as exc:
+                logger.warning("Failed to query MySQL metadata for %s: %s", doc_id, exc)
+                metadata_row = None
+
+            lookup_code = str(
+                (metadata_row or {}).get("standard_code")
+                or ("" if sid.isdigit() else sid)
+            ).strip()
+            chunk_bundle = (
+                await self.get_policy_chunks_by_standard_code(lookup_code)
+                if lookup_code
+                else {"chunk_count": 0, "content": "", "sample_row": None, "content_truncated": False}
+            )
+            sample_row: Dict[str, Any] = chunk_bundle.get("sample_row") or {}
+
+            if not metadata_row and not chunk_bundle.get("chunk_count"):
+                return None
+
+            meta = metadata_row or {}
+            standard_code = str(
+                meta.get("standard_code")
+                or sample_row.get("standard_code")
+                or lookup_code
+                or sid
+            ).strip()
+            raw_doc_name = str(sample_row.get("document_name") or "").strip()
+            raw_cn_name = str(meta.get("chinese_name") or sample_row.get("chinese_name") or "").strip()
+            if raw_cn_name and (not raw_doc_name or raw_doc_name.lower().endswith((".zip", ".pdf"))):
+                preferred_title = raw_cn_name
+            else:
+                preferred_title = raw_doc_name or raw_cn_name or standard_code or f"标准 {sid}"
+
+            content_text = (
+                str(chunk_bundle.get("content") or "").strip()
+                or str(meta.get("application_scope") or sample_row.get("application_scope") or preferred_title)
+            )
             synthetic_record: Dict[str, Any] = {
                 "id": f"std:{sid}",
                 "standard_code": standard_code,
-                "document_name": title,
-                "section_title": str(metadata_row.get("document_type") or "规划标准规范"),
-                "content": str(metadata_row.get("application_scope") or title),
-                "keyword": metadata_row.get("keyword"),
-                "chinese_name": metadata_row.get("chinese_name"),
-                "english_name": metadata_row.get("english_name"),
-                "release_date": metadata_row.get("release_date"),
-                "implement_date": metadata_row.get("implement_date"),
-                "standard_status": metadata_row.get("standard_status"),
-                "release_unit": metadata_row.get("release_unit"),
-                "charge_unit": metadata_row.get("charge_unit"),
-                "draft_unit": metadata_row.get("draft_unit"),
-                "replace_standard": metadata_row.get("replace_standard"),
-                "application_scope": metadata_row.get("application_scope"),
+                "document_name": preferred_title,
+                "section_title": str(meta.get("document_type") or sample_row.get("category") or "规划标准规范"),
+                "category": meta.get("document_type") or sample_row.get("category"),
+                "content": content_text,
+                "chunk_count": int(chunk_bundle.get("chunk_count") or 0),
+                "content_truncated": bool(chunk_bundle.get("content_truncated")),
+                "keyword": meta.get("keyword") or sample_row.get("keyword"),
+                "chinese_name": raw_cn_name or None,
+                "english_name": meta.get("english_name") or sample_row.get("english_name"),
+                "release_date": meta.get("release_date") or sample_row.get("release_date"),
+                "implement_date": meta.get("implement_date") or sample_row.get("implement_date"),
+                "standard_status": meta.get("standard_status") or sample_row.get("standard_status"),
+                "release_unit": meta.get("release_unit") or sample_row.get("release_unit"),
+                "charge_unit": meta.get("charge_unit") or sample_row.get("charge_unit"),
+                "draft_unit": meta.get("draft_unit") or sample_row.get("draft_unit"),
+                "replace_standard": meta.get("replace_standard") or sample_row.get("replace_standard"),
+                "application_scope": meta.get("application_scope") or sample_row.get("application_scope"),
             }
             return self._build_document_detail_payload(synthetic_record, metadata_row)
 
@@ -200,7 +395,12 @@ class DocumentAssetService:
     async def get_download_target(self, doc_id: str) -> Optional[Dict[str, Any]]:
         if str(doc_id).startswith("std:"):
             sid = str(doc_id)[4:].strip()
-            metadata_row = await self.get_metadata_row_by_standard_id(sid)
+            if not sid:
+                return None
+            if sid.isdigit():
+                metadata_row = await self.get_metadata_row_by_standard_id(sid)
+            else:
+                metadata_row = await self.get_metadata_row_by_standard_code(sid)
             if not metadata_row:
                 return None
             standard_code = str(metadata_row.get("standard_code") or f"std_{sid}").strip()
@@ -517,33 +717,48 @@ class DocumentAssetService:
         record: Dict[str, Any],
         metadata_row: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
+        chunk_count = int(record.get("chunk_count") or 0)
+        resolved_category = (
+            metadata_row.get("document_type")
+            if metadata_row and metadata_row.get("document_type")
+            else record.get("category")
+        )
         detail_metadata = {
             "author": metadata_row.get("drafter") if metadata_row else None,
             "description": record.get("application_scope") or record.get("content"),
             "keywords": [record["keyword"]] if record.get("keyword") else [],
-            "publish_date": metadata_row.get("release_date") if metadata_row else record.get("release_date"),
-            "source": metadata_row.get("document_type") if metadata_row else None,
-            "category": metadata_row.get("document_type") if metadata_row else None,
+            "publish_date": _coerce_optional_datetime(
+                metadata_row.get("release_date") if metadata_row else record.get("release_date")
+            ),
+            "source": resolved_category,
+            "category": resolved_category,
+            "chunk_count": chunk_count,
             "tags": [],
             "custom_fields": {
                 "standard_code": record.get("standard_code"),
+                "chunk_count": chunk_count,
+                "content_truncated": bool(record.get("content_truncated")),
                 "reference_standard": metadata_row.get("reference_standard") if metadata_row else None,
                 "replace_standard": metadata_row.get("replace_standard") if metadata_row else record.get("replace_standard"),
                 "relative_path": metadata_row.get("relative_path") if metadata_row else None,
+                "application_scope": record.get("application_scope"),
             },
         }
 
-        original_filename = (
+        original_filename = str(
             (metadata_row or {}).get("original_filename")
             or Path((metadata_row or {}).get("relative_path") or "").name
             or Path((metadata_row or {}).get("pdf_path") or "").name
             or record.get("document_name")
+            or record.get("standard_code")
+            or record.get("id")
         )
         file_type = Path(original_filename).suffix.lstrip(".").lower() or "pdf"
         file_size = int((metadata_row or {}).get("file_size_bytes") or 0)
         upload_time = (
-            (metadata_row or {}).get("asset_imported_at")
-            or (metadata_row or {}).get("release_date")
+            _coerce_optional_datetime((metadata_row or {}).get("asset_imported_at"))
+            or _coerce_optional_datetime((metadata_row or {}).get("release_date"))
+            or _coerce_optional_datetime(record.get("release_date"))
             or datetime.now(timezone.utc).replace(tzinfo=None)
         )
 
@@ -567,9 +782,13 @@ class DocumentAssetService:
                 "mime_type": (metadata_row or {}).get("mime_type") or mimetypes.guess_type(original_filename)[0] or "application/octet-stream",
             },
             "standard_info": {
-                "code": record.get("standard_code"),
-                "release_date": (metadata_row or {}).get("release_date") or record.get("release_date"),
-                "implement_date": (metadata_row or {}).get("implement_date") or record.get("implement_date"),
+                "code": str(record.get("standard_code") or ""),
+                "release_date": _coerce_optional_datetime(
+                    (metadata_row or {}).get("release_date") or record.get("release_date")
+                ),
+                "implement_date": _coerce_optional_datetime(
+                    (metadata_row or {}).get("implement_date") or record.get("implement_date")
+                ),
                 "draft_unit": (metadata_row or {}).get("draft_unit") or record.get("draft_unit"),
                 "keyword": (metadata_row or {}).get("keyword") or record.get("keyword"),
                 "status": (metadata_row or {}).get("standard_status") or record.get("standard_status"),
