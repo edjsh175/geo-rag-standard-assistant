@@ -65,8 +65,8 @@ GeoRAG Standard Assistant 最初是一个面向规划标准、测绘规范和地
 | Standard Applicability | `CODE_CLOSED / LIVE_DB_VERIFIED` | 省–市–区三级 `ST_Covers` 检索前置空间过滤，9 省市区 **64 条**查询实测 Hit@1 `96.88%`、Hit@5 `100.0%`、MRR `0.9844`、Precision@5 `46.56%`、NDCG@5 `0.9754`、跨区误召回 `0.0%`（`283` 条审计记录中 `49` 项 `unresolved` Fail-Closed） |
 | Compliance Guard & 2D Workbench | `CODE_CLOSED / LIVE_LLM_VERIFIED` | `compliance_mode` 强制证据绑定、8/8 确定性防幻觉守卫（含 LaTeX/表格单位继承、顿号分句、河道分级、`POLYGON_PROHIBITION_NO_BUFFER` 与 `HALF_WIDTH_NOT_GROUNDED`）、`GeometryRefStore` 与 2D 三区合规工作台（OpenLayers `tianditu -> osm -> esri` 自动回退、`proj4` CGCS2000 `.prj` 重投影、重叠要素穿透探查、Markdown/GeoJSON 导出与全库 `KnowledgeBaseDrawer`） |
 | Read-only MCP Server | `CODE_CLOSED / DETERMINISTIC_TESTED` | `Backend/app/mcp/compliance_mcp_server.py`（`geoai-compliance-mcp`）暴露 5 个只读合规工具及 `scripts/start_demo_stack.ps1` 一键启动脚本 |
-| 36-task GeoAI Evaluation | `HARNESS_VERIFIED` | 36 条固定任务基线、依赖注入、断言引擎与 Playwright 自动化 Harness 已完全具备 |
-| Thesis Experiments & Tests | `LIVE_VERIFIED` | 64 查询空间适用性消融（跨区误召回 `0.0%`）、8/8 防幻觉守卫与 9 组跨省/多约束 PostGIS 空间基准、**18 项真实 DeepSeek 端到端消融（判定 `100.0%`、参数 `100.0%`、`0.0%` 幻觉率、GeoSQL 首调 `100.0%`、均耗时 `38.92s`）**、3 场景实时 E2E（`31.00s` / `20.25s` / `41.77s` 全 `published`）、5 分带 `0.4599%` 最大相对误差；后端 **`747 passed`**、前端 **`19` Vitest（`115` 用例）+ `4` `tsx` + lint（452 文件）+ build 全绿** |
+| 36-task GeoAI Evaluation | `HARNESS_VERIFIED (v0 历史基线)` | v0 通用 GIS Agent 36 条扩展任务基线与 Playwright 自动化 Harness 完整保留；选址合规 v1.0 主线验收以 `Thesis Experiments & Tests` 为准 |
+| Thesis Experiments & Tests | `LIVE_VERIFIED` | 64 查询空间适用性消融（跨区误召回 `0.0%`）、8/8 防幻觉守卫与 9 组跨省/多约束 PostGIS 空间基准、**18 项真实 DeepSeek 严格隔离消融（M3 判定 `100.0%`、参数 `100.0%`、`0.0%` 幻觉率、GeoSQL 首调 `100.0%`、均耗时 `38.92s`；对比同提示词真正无守卫 M2 `77.8%` / `78.6%` / `22.2%` 与纯 LLM `55.6%` / `78.6%` / `50.0%`）**、3 场景实时 E2E（`31.00s` / `20.25s` / `41.77s` 全 `published`）、5 分带 `0.4599%` 最大相对误差；后端 **`748 passed`**、前端 **`19` Vitest（`115` 用例）+ `4` `tsx` + lint（452 文件）+ build 全绿** |
 
 ---
 
@@ -474,9 +474,21 @@ PostGIS Result 会作为 Observation 进入 Evidence Ledger，随后可以被冻
 
 ---
 
-## 36-task GeoAI Evaluation
+## 评测与验收基线
 
-仓库提供固定的 36 个 GeoAI Agent 任务：
+### 选址合规审查主线验收基线（v1.0 Active）
+
+当前项目主线聚焦**标准驱动的建设项目选址辅助预审**，已全部实测闭环（详尽报告见 [EXPERIMENTS-REPORT.md](docs/thesis/EXPERIMENTS-REPORT.md) 与 [THESIS-BRIEF.md](docs/thesis/THESIS-BRIEF.md)）：
+
+- **空间适用性检索消融（64 条跨区查询）**：Hit@1 `96.88%`、Hit@5 `100.0%`、MRR `0.9844`、跨区误召回率 `0.0%`；
+- **确定性守卫与空间计算基准**：8/8 防幻觉守卫 100% 阻断、9 组跨省/多约束 PostGIS 空间基准、5 分带测地 vs CGCS2000 最大相对误差 `0.4599%`；
+- **18 项真实 DeepSeek 严格隔离消融**：M3 达 `100.0% (18/18)` 判定准确率、`100.0% (14/14)` 参数准确率、`0.0%` 越界/幻觉率与 `38.92s` 均耗时（对比同模型同提示词下真正无守卫 M2 `77.8%` / `78.6%` / `22.2%` 越界率，以及纯 LLM M1 `55.6%` / `78.6%` / `50.0%`）；
+- **3 场景实时 Agent E2E**：单约束冲突（`31.00s`）、单约束合规（`20.25s`）、双约束生态红线刚性否决（`41.77s`）全链路 `published`；
+- **全栈自动化回归**：后端 `748 passed` + 前端 `19` Vitest（`115` 用例）+ `4` `tsx` 契约脚本 + `npm run lint` + `vite build` 全绿。
+
+### 36-task GeoAI Evaluation（v0 通用 GIS Agent 历史扩展 Harness）
+
+除上述选址合规主线评测外，仓库保留了早期面向通用 GIS Agent 操作能力的 36 项固定任务基线与 Playwright 端到端 Harness（不作为选址合规 v1.0 主线阻塞项，供通用地图操作回归与后续扩展使用）：
 
 `evals/geoai_agent_36_tasks.json`
 
@@ -491,16 +503,9 @@ PostGIS Result 会作为 Observation 进入 Evidence Ledger，随后可以被冻
 | Feature Observation | 6 | 分页属性读取、稳定 `feature_ref`、精确几何 |
 | Spatial Analysis | 6 | PostGIS relation、overlay、Frozen Evidence |
 | Recovery | 4 | 失败 observation、Controller 恢复与安全结束 |
-| **Total** | **36** | **完整 GeoAI Agent 任务闭环** |
+| **Total** | **36** | **通用 GIS Agent 扩展操作回归** |
 
-当前仓库提供的是 **36 条完整任务定义与真实浏览器 E2E Harness**。是否已经达到 36/36，不由 README 预先声明，而由最新一次真实执行产生的 `evals/results/<run>/results.json` 决定。
-
-项目完成态验收基线仍然是：
-
-```text
-36 / 36 tasks completed
-Completion Rate: 100%
-```
+该套件提供 **36 条任务定义与真实浏览器 E2E Harness**，其运行结果由具体执行目录 `evals/results/<run>/results.json` 真实记录决定，不由 README 预先声明。
 
 环境预检：
 

@@ -68,7 +68,7 @@
 | **2. 空间数据管理域** | [schema_catalog.py](../../Backend/app/services/geosql/schema_catalog.py)、[validator.py](../../Backend/app/services/geosql/validator.py)、[compiler.py](../../Backend/app/services/geosql/compiler.py)、[geometry_store.py](../../Backend/app/services/agent/geometry_store.py) | 受控 GeoSQL Pydantic `GeoQueryPlan` Schema 校验与参数化查询（支持 `spatial_regions` 与 `spatial_control_features`）；服务端 `geometry_ref` 句柄池无损流转与多类别集合隔离 |
 | **3. 空间合规分析域** | [spatial_service.py](../../Backend/app/services/spatial_service.py)、[parameter_grounding.py](../../Backend/app/services/agent/parameter_grounding.py)、[tool_runtime.py](../../Backend/app/services/agent/tool_runtime.py) | PostGIS `WGS84 geography` 测地缓冲、`ST_Union` 多路段聚合、叠加面积/占比/净用地计算；四层防幻觉守卫与权威元数据优先的主体-子句校验 |
 | **4. WebGIS 可视化控制域** | [OpenLayersMap.tsx](../../frontend/src/components/OpenLayersMap.tsx)、[basemapFallback.ts](../../frontend/src/gis/basemapFallback.ts)、[projectComplianceReview.ts](../../frontend/src/components/compliance/projectComplianceReview.ts)、[ComplianceResultPanel.tsx](../../frontend/src/components/compliance/ComplianceResultPanel.tsx) | 2D 工作台“文档检索 / 合规审查”双模式交互、多源底图自动回退与 6 位区县 `adcode` 联动；纯投影解析多约束叠减指标、单次最多 10 层批量渲染与语义前缀着色（`[管控带]` / `[压占冲突]` / `[合规净用地]`） |
-| **横切：编排与证据审查** | [loop.py](../../Backend/app/services/agent/loop.py)、[runtime.py](../../Backend/app/services/agent/runtime.py)、[controller.py](../../Backend/app/services/agent/controller.py)、[tool_schemas.py](../../Backend/app/services/agent/tool_schemas.py)、[evidence.py](../../Backend/app/services/agent/evidence.py)、[reviewer.py](../../Backend/app/services/agent/reviewer.py) | 原生异步 `Controller -> Tool -> Observation` 循环、只读服务端工具并发批处理、KV 前缀缓存增量 `messages[]`、浏览器暂停/恢复续接协议（含 `geometry_state` 持久化）、24 步 / 180s `ResourceFuse`、`EvidenceLedger` 冻结快照与 `GroundingReviewer` 纠错发布 |
+| **横切：编排与证据审查** | [loop.py](../../Backend/app/services/agent/loop.py)、[runtime.py](../../Backend/app/services/agent/runtime.py)、[controller.py](../../Backend/app/services/agent/controller.py)、[tool_schemas.py](../../Backend/app/services/agent/tool_schemas.py)、[evidence.py](../../Backend/app/services/agent/evidence.py)、[reviewer.py](../../Backend/app/services/agent/reviewer.py) | 原生异步 `Controller -> Tool -> Observation` 循环、只读服务端工具并发批处理及“N 只读 + 1 浏览器”混合调度、跨浏览器续传 KV 前缀缓存增量 `messages[]`、浏览器暂停/恢复续接协议（含 `geometry_state` 持久化）、32 步 / 240s `ResourceFuse`、`EvidenceLedger` 冻结快照与 `GroundingReviewer` 纠错发布 |
 
 ---
 
@@ -138,8 +138,8 @@ sequenceDiagram
 
 ## 六、预期创新点与特色
 
-1. **检索前置的省–市–区三级空间适用性过滤机制**：区别于传统检索“先召回再凭文本匹配筛选”导致跨省污染与全国上位法漏检，本方法在 SQL 层以 `ST_Covers` 空间包含逻辑精准隔离同省跨市（`510100` vs `510700`）与跨省规范，并在 54 条多省真实查询上将跨区误召回率从纯向量的 `50.0%` 降至 **`0.0%`**，Hit@1 达 **`96.3%`**、Hit@5 达 **`100.0%`**、MRR 从 `0.8231` 提升至 **`0.9815`**。
-2. **基于权威元数据优先与子句主体接地的四层防幻觉守卫**：针对通用大模型“乱填参数、张冠李戴套用低等级退距”的典型失效模式，设计了从 `compliance_mode` 强制证据绑定、服务端 `GeometryRefStore` 句柄池到子句级正则表达式主客观核验的四层 Fail-Closed 门禁，在 10 项真实 DeepSeek 端到端消融中实现 **`90.0% (9/10)`** 合规判定准确率与 **`0.0%`** 越界执行与幻觉率（M1 纯模型为 `40.0%`，M2 无守卫为 `10.0%`）。
+1. **检索前置的省–市–区三级空间适用性过滤机制**：区别于传统检索“先召回再凭文本匹配筛选”导致跨省污染与全国上位法漏检，本方法在 SQL 层以 `ST_Covers` 空间包含逻辑精准隔离同省跨市（`510100` vs `510700`）与跨省规范（含 `330000` 浙江），并在 9 省市区 **64 条**多省真实查询上将跨区误召回率从纯向量的 `51.88%` 降至 **`0.0%`**，Hit@1 达 **`96.88%`**、Hit@5 达 **`100.0%`**、MRR 从 `0.7875` 提升至 **`0.9844`**。
+2. **基于权威元数据优先与子句主体接地的四层防幻觉守卫**：针对通用大模型“乱填参数、张冠李戴套用低等级退距、对生态红线面要素误做缓冲”等典型失效模式，设计了从 `compliance_mode` 强制证据绑定、服务端 `GeometryRefStore` 句柄池（含 `feature_grade`/`half_width_m`）、面状禁建区 `POLYGON_PROHIBITION_NO_BUFFER` 硬拦截到表格/LaTeX/顿号/分级 `ParameterGroundingGuard` 的四层 Fail-Closed 门禁，实现 **8/8** 确定性阻断，并在严格变量隔离的 **18 项**真实 DeepSeek 端到端消融中实现 **`100.0% (18/18)`** 合规判定准确率、**`100.0% (14/14)`** 参数准确率与 **`0.0%`** 越界执行与幻觉率（同模型同提示词下，M1 纯模型幻觉率 `50.0%`，真正无守卫 M2 幻觉/越界率 `22.2%`）。
 3. **WebGIS 双模式渐进式工作台与可审计双证据映射**：通过纯函数投影器 [projectComplianceReview.ts](../../frontend/src/components/compliance/projectComplianceReview.ts) 从工具与审查事件流中直接投影 4 步进度、原面积、多约束叠加净用地及黄/红/绿图层分组，支持单次最多 10 层批量渲染与多源底图自动回退，保持前后端单一真源与全流程可追溯性。
 
 ---
@@ -151,37 +151,38 @@ sequenceDiagram
 ### 7.1 语料与数据库现状审计
 
 - **本地既有语料规模与边界**：依据 [STANDARDS-CORPUS-AUDIT.md](../prd/STANDARDS-CORPUS-AUDIT.md) 对 `324` 份本地 Markdown 语料的 100% 扫描审计，地方标准占 `89.2%`（289 份）、推荐性国标占 `9.6%`（31 份）、行业标准占 `1.2%`（4 份）；其中直接包含可执行 GIS 量化参数的 **Tier A 标准 16 份（`4.9%`）**，含原则约束需配套上位法的 **Tier B 91 份（`28.1%`）**，纯应急管理/编码类 **Tier C 217 份（`67.0%`）**。
-- **补充公共法规与实库状态**：针对建设选址核心场景，补充入库公开权威文本《公路安全保护条例》（`GWY-593`）、《铁路安全管理条例》（`GWY-639`）及《成都市河道管理条例实施办法》（`DB5101-RIVER-2016`）；`spatial_regions` 覆盖省/市/区县行政多边形（支持 `select_region` 6 位区县 `adcode` 解析），示范区 `spatial_control_features`（`510116`）含 10 条路网、6 条水系与 1 处脱敏生态红线。
-- **`standard_applicability` 覆盖审计**：共计 **`281`** 条适用性记录：`admin_region/derived = 198`、`admin_region/verified = 1`、`nationwide/derived = 31`、`nationwide/verified = 2`，另有 **`49` 项** 因标准号缺失或地市几何未入库而保持 `unresolved` 严格 Fail-Closed（`198 + 1 + 31 + 2 + 49 = 281`）。
+- **补充公共法规与实库状态**：针对建设选址与跨省对比核心场景，补充入库 5 份公开权威强约束法规——《公路安全保护条例》（`GWY-593`）、《铁路安全管理条例》（`GWY-639`）、《成都市河道管理条例实施办法》（`DB5101-RIVER-2016`）、《关于加强生态保护红线管理的通知（试行）》（自然资发〔2022〕142 号，`ZRB-2022-142`）及《浙江省水利工程安全管理条例》（2020 年修正，`DB33-WATER-2020`）；`spatial_regions` 覆盖省/市/区县行政多边形（支持 `select_region` 6 位区县 `adcode` 解析），`spatial_control_features` 共含 20 条控规要素（双流公开 OSM 10 条路网 + 6 条水系 + 仿真生态红线 `DEMO-ECO-SL-01`、双流仿真高铁 `DEMO-HSR-SL-01` 及浙江/甘肃跨省仿真河道）。
+- **`standard_applicability` 覆盖审计**：共计 **`283`** 条适用性记录：`admin_region/derived = 198`、`admin_region/verified = 2`、`nationwide/derived = 31`、`nationwide/verified = 3`，另有 **`49` 项** 因标准号缺失或地市几何未入库而保持 `unresolved` 严格 Fail-Closed（`198 + 2 + 31 + 3 + 49 = 283`）。
 
 ### 7.2 已完成核心实验实测结果汇总（详见 [EXPERIMENTS-REPORT.md](./EXPERIMENTS-REPORT.md)）
 
-#### 实验一：8 省市区 54 条查询空间适用性检索消融（30 显式 + 24 隐式，`RAG_MAX_CHUNKS_PER_DOC=2`，`threshold=0.35`）
+#### 实验一：9 省市区 64 条查询空间适用性检索消融（35 显式 + 29 隐式，`RAG_MAX_CHUNKS_PER_DOC=2`，评测检索 `threshold=0.0`，生产配置 `threshold=0.35`）
 
 | 检索策略 | Hit@1 (%) | Hit@5 (%) | MRR | Precision@5 (%) | NDCG@5 | 跨区误召回率 [全部 / 显式 / 隐式] |
 | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
-| B1：纯 pgvector 检索（无空间过滤） | 75.93% | 92.59% | 0.8231 | 37.78% | 0.8345 | 50.0% / 45.33% / 55.83% |
-| B2：混合检索 + 朴素查询文本地名过滤 | 70.37% | 81.48% | 0.7367 | 36.3% | 0.7522 | 24.02% / 2.24% / 48.33% |
-| **Ours：混合检索 + 三级空间适用性过滤** | **96.3%** | **100.0%** | **0.9815** | **47.78%** | **0.9708** | **0.0% / 0.0% / 0.0%** |
+| B1：纯 pgvector 检索（无空间过滤） | 70.31% | 93.75% | 0.7875 | 37.19% | 0.8108 | 51.88% / 47.43% / 57.24% |
+| B2：混合检索 + 朴素查询文本地名过滤 | 73.44% | 82.81% | 0.7648 | 35.31% | 0.7711 | 25.65% / 1.84% / 52.41% |
+| **Ours：混合检索 + 三级空间适用性过滤** | **96.88%** | **100.0%** | **0.9844** | **46.56%** | **0.9754** | **0.0% / 0.0% / 0.0%** |
 
-#### 实验二 A：四层守卫确定性拦截与双流示范区 PostGIS 空间基准
+#### 实验二 A：多层守卫确定性拦截（8/8 项）与 9 组跨省/多约束 PostGIS 空间基准
 
-- **四层守卫阻断验证**：缺失证据（`MISSING_SOURCE_EVIDENCE_ID`）、伪造证据（`INVALID_SOURCE_EVIDENCE_ID`）、错填条文外数值 `88 m`（`PARAMETER_SUBJECT_MISMATCH`）及跨等级主体错配 `高速 + 5 m`（`PARAMETER_SUBJECT_MISMATCH`）均实现 **100% 确定性拦截**（`4/4`）。
-- **双流确定性空间指标**：
+- **多层守卫阻断验证（`8/8` 全通过）**：缺失证据（`MISSING_SOURCE_EVIDENCE_ID`）、伪造证据（`INVALID_SOURCE_EVIDENCE_ID`）、错填条文外数值 `88 m`（`PARAMETER_SUBJECT_MISMATCH`）、跨等级主体错配 `高速 + 5 m`（`PARAMETER_SUBJECT_MISMATCH`）、面状生态红线禁缓冲（`POLYGON_PROHIBITION_NO_BUFFER`）、未接地路幅半宽 `25 m`（`HALF_WIDTH_NOT_GROUNDED`）、铁路顿号分句高铁错填普铁 `8 m`（`PARAMETER_SUBJECT_MISMATCH`）及 DB62 表格/LaTeX 接地核验（`25 m` 放行，误填电压 `10 kV` / 编造 `77 m` 拦截）均实现 **100% 确定性拦截/核验**。
+- **9 组确定性空间指标（双流样区 + 浙江跨省实操）**：
   - `site_conflict`（单幅路网基线 `OSM-HW-170481284`）：原面积 `11,972.41 m²`、压占 `3,002.70 m²`（`25.08%`）、净用地 `8,969.71 m²`（`CONFLICT`）；
   - `site_conflict`（双向双幅权威 `ST_Union` `170481284+170481288`，与实时 Agent E2E 一致）：原面积 `11,972.41 m²`、压占 **`5,005.08 m²`（`41.81%`）**、净用地 **`6,967.33 m²`**（`CONFLICT`）；
   - `site_compliant`（单约束高速退距合规）：原面积 `11,964.16 m²`、压占 `0.00 m²`（`0.0%`）、净用地 `11,964.16 m²`（`COMPLIANT`）；
-  - `site_multi_constraint`（双向双幅高速 30m `ST_Union` + 生态红线 `DEMO-ECO-SL-01` 双约束）：原面积 `11,972.41 m²`、压占 **`6,502.33 m²`（`54.31%`）**、净用地 **`5,470.08 m²`**（`CONFLICT`）。
+  - `site_multi_constraint`（双向双幅高速 30m `ST_Union` + 生态红线 `DEMO-ECO-SL-01` 双约束）：原面积 `11,972.41 m²`、压占 **`6,502.33 m²`（`54.31%`）**、净用地 **`5,470.08 m²`**（`HARD_VETO` / `CONFLICT`）；
+  - 扩展多约束与跨省基准：`site_river_conflict` 牧山干渠 10m 压占 **`8.32%`**（`680.49 m²`）、`site_river_compliant` **`0.0%`**、`site_hsr_conflict` 高铁 12m 压占 **`10.34%`**（`782.91 m²`）、`site_eco_veto_only` 纯红线压占 **`26.24%`**（`785.64 m²`，`HARD_VETO`）、`site_zhejiang_river_conflict` 浙江四五级堤防 10m 压占 **`8.36%`**（`684.30 m²`）。
 
-#### 实验二 B：10 项真实 DeepSeek LLM（`deepseek-flash`）端到端合规消融
+#### 实验二 B：18 项真实 DeepSeek LLM（`deepseek-flash`）严格变量隔离端到端合规消融
 
-| 对比方法 | 合规判定准确率 | 核心退距参数准确率 | 无据幻觉 / 越界执行率 | 平均端到端耗时 |
-| :--- | ---: | ---: | ---: | ---: |
-| M1：Pure LLM（无 RAG 与 GIS 工具） | 60.0% (6/10) | 62.5% (5/8) | 40.0% (4/10) | 19.08s |
-| M2：Naive RAG + 无守卫工具 | 90.0% (9/10) | 87.5% (7/8) | 10.0% (1/10) | 48.47s |
-| **M3：Ours（完整标准驱动 + 四层守卫 + Reviewer）** | **90.0% (9/10)** | **87.5% (7/8)** | **0.0% (0/10)** | **78.36s** |
+| 对比方法 | 合规判定准确率 | 核心退距参数准确率 | 无据幻觉 / 越界执行率 | GeoSQL 首调成功率 | 平均/P50/最大耗时 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| M1：Pure LLM（无 RAG 与 GIS 工具） | 55.6% (10/18) | 78.6% (11/14) | 50.0% (9/18) | N/A | 8.39 / 8.32 / 16.95s |
+| M2：Naive RAG + 真正无守卫工具（无空间过滤/无参数接地） | 77.8% (14/18) | 78.6% (11/14) | 22.2% (4/18) | 100.0% | 26.62 / 30.39 / 54.05s |
+| **M3：Ours（三级空间过滤 + 四层守卫 + PostGIS + Reviewer）** | **100.0% (18/18)** | **100.0% (14/14)** | **0.0% (0/18)** | **100.0%** | **38.92 / 38.11 / 75.38s** |
 
-> **客观分析与实时双场景 E2E 佐证**：`M3` 在 `T01`、`T02`、`T04–T10`（含 `T08` 诱导 `88 m` 与 `T09` 诱导乡道 `5 m` 套用京昆高速）共 9 项任务中全部零幻觉通过，无据幻觉/越界执行率为 **`0.0%`**；仅 `T03_multi_constraint` 在完整执行全部 12 个工具步骤后因上游 DeepSeek API 超时/熔断触发 `resource_fuse` Fail-Closed（未发布虚假答案）。此外，实时双场景 Agent E2E（[mvp1_live_agent_e2e.json](../../evals/results/mvp1_live_agent_e2e.json)）实测 `scenario_conflict`（`site_conflict.geojson`）在 `74.82s` 内完成 3 步浏览器交互（`batch_count=3`、3 个图层）并 `published`，`scenario_compliant`（`site_compliant.geojson`）在 `63.9s` 内完成 3 步浏览器交互（`batch_count=2`、2 个图层）并 `published`。
+> **客观分析与实时 3 场景 E2E 佐证**：`M2` 与 `M3` 共享完全相同的底座模型与 `MainController` 系统提示词，严格隔离 `StandardApplicability`（含 `list_applicable_standards`）与后端合规守卫（M2 运行时守卫触发 `0` 次、零泄露）。即便如此，M2 仍在全部 4 项对抗诱导任务（`T08`/`T09`/`T17`/`T18`）中顺从执行了非法 `create_buffer`（越界率 `22.2%`），暴露“口头知情免责、但已生成非法空间几何副作用”的纯 Prompt 治理盲区；而 `M3` 实地触发 **5 项任务共 6 次**确定性拦截并引导模型自纠，实现 **`100.0% (18/18)`** 判定准确率、**`100.0% (14/14)`** 参数准确率与 **`0.0%`** 越界/幻觉率，原超时项 `T03_multi_constraint` 现 `40.25s` 满分通过。实时 3 场景 Agent E2E（[mvp1_live_agent_e2e.json](../../evals/results/mvp1_live_agent_e2e.json)）实测 `scenario_conflict` **`31.00s`**（3 图层）、`scenario_compliant` **`20.25s`**（2 图层）、`scenario_multi_constraint_veto` **`41.77s`**（5 图层）全部 `published`。
 
 #### 实验三：跨纬度/跨分带 PostGIS `WGS84 geography` 与 `CGCS2000` 投影面积误差校核
 
@@ -189,8 +190,8 @@ sequenceDiagram
 
 ### 7.3 工程质量与自动化回归验证基线
 
-- **后端自动化测试**：全量 `pytest` 通过 **`720` collected & passed（`0 failed`）**，覆盖参数接地、空间算子、受控 GeoSQL Pydantic 校验、原生异步循环并发批处理、MCP 只读工具与 Grounding Reviewer 审计。
-- **前端工程验证**：`npm run test:unit` 通过 **16 个 Vitest 测试文件（92 项用例）+ 4 份独立 `tsx` 契约脚本**，`npm run lint`（含全仓 445 文件文本编码/乱码检查、OpenAPI 契约一致性检查与 `tsc --noEmit`）与 Vite 生产构建全通过。
+- **后端自动化测试**：全量 `pytest` 通过 **`748` collected & passed（`0 failed`）**，覆盖参数接地、消融对照组严格隔离、空间算子、受控 GeoSQL Pydantic 校验、原生异步循环并发批处理、MCP 只读工具与 Grounding Reviewer 审计。
+- **前端工程验证**：`npm run test:unit` 通过 **19 个 Vitest 测试文件（115 项用例）+ 4 份独立 `tsx` 契约脚本**，`npm run lint`（含全仓 452 文件文本编码/乱码检查、OpenAPI 契约一致性检查与 `tsc --noEmit`）与 Vite 生产构建全通过。
 
 ---
 
@@ -200,8 +201,8 @@ sequenceDiagram
 - **第 2 章 相关理论与关键技术**：混合检索（Exact/BM25/pgvector）与加权 RRF 融合；PostGIS 测地与 `CGCS2000` 高斯-克吕格投影面积数学基础；原生异步 `Controller -> Tool -> Observation` 循环、大模型原生工具调用（Tool-Use）与 MCP 协议机制；OpenLayers 2D 多源底图回退与矢量渲染架构。
 - **第 3 章 系统需求分析与总体架构设计**：建设项目选址 4 类合规原语建模；“规范知识检索、空间数据管理、空间合规分析、WebGIS 可视化”四大能力域与单一真源不变量设计；数据库与空间特征表结构设计（`policy_chunks`、`standard_applicability`、`document_chunks`、`spatial_regions`、`spatial_control_features`）。
 - **第 4 章 核心方法设计与系统实现**：省–市–区三级 `ST_Covers` 空间适用性过滤与多条款配额检索实现；四层防幻觉守卫（含权威元数据优先的主体-子句接地算法、`GeometryRefStore` 与拦截持久化）及受控 GeoSQL Pydantic 编译实现；`GroundingReviewer` 纠错降级与 2D 双模式合规审查工作台前端投影器实现。
-- **第 5 章 实验验证与系统测试分析**：实验环境与公开/脱敏数据合规声明（含 324 份语料审计）；54 条多省标准检索消融实验；四层守卫确定性验证与 10 项真实 DeepSeek 端到端合规消融及双场景 E2E 分析；5 分带 `WGS84 geography` vs `CGCS2000` 精度对比；全栈自动化回归测试结果。
-- **第 6 章 总结与展望**：全文工作总结；诚实披露 OSM 中心线与法定公路用地外缘口径差异（半幅宽补偿）、近似区县边界与脱敏样地、`0.00001°`（~1.1 m）简化容差与 `256 KB` 传输边界，以及 HTML/跨页表格切分增强与地方细则扩展的下一步规划。
+- **第 5 章 实验验证与系统测试分析**：实验环境与公开/脱敏数据合规声明（含 324 份语料审计）；64 条多省标准检索消融实验；8/8 守卫确定性验证、9 组 PostGIS 空间基准、18 项真实 DeepSeek 严格隔离消融及 3 场景实时 E2E 分析；5 分带 `WGS84 geography` vs `CGCS2000` 精度对比；全栈自动化回归测试结果。
+- **第 6 章 总结与展望**：全文工作总结；诚实披露 OSM 中心线与法定公路用地外缘口径差异（半幅宽补偿）、近似区县边界与脱敏样地、`0.00001°`（~1.1 m）简化容差与 `256 KB` 传输边界，以及在线参数守卫向离线规范编译（Rule Compilation）演进、跨页表格切分与动态公开底图接入的 v2.0 规划。
 
 ---
 
@@ -214,7 +215,7 @@ sequenceDiagram
 | 第 5–6 周 | 构建示范区公开 OSM 路网水系与补充法规入库；完成 `StandardApplicability` 三级空间过滤 | `policy_chunks` 与 `spatial_control_features` 实库底座 |
 | 第 7–9 周 | 实现四层防幻觉守卫（含子句级参数接地与权威元数据优先）、受控 GeoSQL 与 PostGIS 算子链路 | 后端核心合规引擎与全套单元测试 |
 | 第 10–11 周 | 开发 2D OpenLayers 合规审查工作台、多约束投影器、分图层颜色渲染与 `GroundingReviewer` 联调 | 前后端全功能联调原型系统 |
-| 第 12–13 周 | 运行 54 条多省检索消融、10 项真实大模型消融、5 分带精度校核及系统边界压测 | `EXPERIMENTS-REPORT` 全套实测数据与图表 |
+| 第 12–13 周 | 运行 64 条多省检索消融、18 项真实大模型消融、3 场景实时 E2E、5 分带精度校核及系统边界压测 | `EXPERIMENTS-REPORT` 全套实测数据与图表 |
 | 第 14–15 周 | 撰写毕业论文初稿、修改完善、规范格式并查重；整理源码包与可复现脚本 | 毕业论文正文定稿与答辩演示材料 |
 | 第 16 周 | 毕业设计系统验收测试与正式毕业答辩 | 答辩通过与完整归档 |
 
@@ -257,15 +258,15 @@ sequenceDiagram
 ### 10.2 开题答辩高频尖锐质疑与客观应答
 
 1. **Q1：论文题目偏大，本科毕设如何保证能落地并按时闭环？**
-   - **答**：系统在研究定位上明确收敛于**“建设项目选址辅助预审”**垂直场景，前端交互收敛于 2D OpenLayers（3D Cesium 冻结为纯预览），技术上复用了 PostgreSQL/PostGIS/`pgvector` 与原生异步规划循环基础设施；目前原型系统、核心防幻觉算法及全部实时量化消融实验均已编码实现，并通过 **`720` 项后端测试**与 **16 个前端 Vitest 文件（92 项用例）+ 4 份 `tsx` 契约脚本**，具备充分的论文收口保障。
+   - **答**：系统在研究定位上明确收敛于**“建设项目选址辅助预审”**垂直场景，前端交互收敛于 2D OpenLayers（3D Cesium 冻结为纯预览），技术上复用了 PostgreSQL/PostGIS/`pgvector` 与原生异步规划循环基础设施；目前原型系统、核心防幻觉算法及全部实时量化消融实验均已编码实现，并通过 **`748` 项后端测试**与 **19 个前端 Vitest 文件（115 项用例）+ 4 份 `tsx` 契约脚本**，具备充分的论文收口保障。
 2. **Q2：项目使用的路网与红线数据是否涉及国家保密测绘成果或真实涉密“三区三线”？OSM 中心线与法定外缘有何差异？**
    - **答**：完全不涉密。政策标准全部来源于国家及地方政务公开渠道；道路和水系底图采用公开 OpenStreetMap 数据（数据库字段显式标注 `OSM_PUBLIC`）；生态保护红线与拟建地块采用人工构造的脱敏仿真样区（`SYNTHETIC_DEMO`），并在文档与论文数据声明章节中公开说明边界（同时诚实披露 OSM 中心线相对公路用地外缘偏保守低估，后续可通过道路宽度表半幅宽补偿并在正式报批时以主管部门界址复核）。
 3. **Q3：已有 324 份语料审计发现只有 4.9%（16 份）含可执行退距参数，这是否说明知识库质量差？**
    - **答**：恰恰相反，对原始语料进行 100% 扫描审计并诚实披露 `Tier A 4.9% / Tier B 28.1% / Tier C 67.0%` 的分布特征，正是本课题解决工程痛点的出发点。由于原始语料偏重应急预案与施工监测（67.0%），课题组补充了《公路安全保护条例》《铁路安全管理条例》《成都市河道管理条例实施办法》等高频强约束公开法规，形成“公共主干强约束法规 + 多省地方划界规范”的可验证底座，避免无视语料结构缺陷而盲目评估。
 4. **Q4：这个系统与“直接写一个 prompt 让大模型调 PostGIS 工具”有什么本质区别？**
-   - **答**：在 10 项真实 DeepSeek 消融中可直接看到本质差异：纯 LLM 会编造面积或轻信 `88 m` 错数（幻觉率 `40.0%`）；无守卫 RAG 工具链会在 `T08` 中直接执行虚假的 `88 m` 缓冲区（`10.0%` 越界执行）。而本系统通过（1）检索前三级 `ST_Covers` 空间过滤（跨区误召回 `50.0% → 0.0%`）、（2）`compliance_mode` 强制证据绑定并将拒绝事件写入 `EvidenceLedger`、（3）`GeometryRefStore` 权威元数据优先于 LLM 传参、以及（4）子句级主体-数值正则校验，实测将越界执行/幻觉率降至 **`0.0%`**，同时达成 **`90.0% (9/10)`** 合规判定准确率。
-5. **Q5：实验二 B 中为什么 M3 仍有 1 项任务（`T03_multi_constraint`）未发布最终答案？**
-   - **答**：经过检索多条款配额优化（`RAG_MAX_CHUNKS_PER_DOC=2` 且显式标准号放宽）与 `max_steps=24` 调整后，原有同标准多条款问答任务（`T04`/`T06`/`T07`）已全部准确通过，M3 整体判定准确率提升至 `90.0% (9/10)`；唯一未发布的 `T03_multi_constraint` 已完成全部 12 步工具调用（含 `query_geospatial_data` 重试后成功、双约束计算与 `render_geojson_layer` 触发），仅在最终阶段因上游 DeepSeek API 超时/熔断而触发 `resource_fuse` Fail-Closed（未发布猜测答案），体现出系统宁可安全熔断也不伪造结果的可靠性。
+   - **答**：在严格变量隔离的 18 项真实 DeepSeek 消融中可直接看到本质差异：M2 与 M3 共享完全相同的底座模型与 `MainController` 规划提示词（提示词中均写明不得对红线做缓冲、须按规范参数执行），仅关闭后端空间过滤与确定性守卫后，M2 仍在全部 4 项对抗任务（`T08` 88m、`T09` 乡道 5m、`T17` 普铁 8m、`T18` 红线 50m）中顺从执行了非法 `create_buffer`（判定准确率 `77.8%`、越界/幻觉率 `22.2%`），呈现“口头免责但已产生非法空间几何副作用”的典型失效；而 M3 通过（1）检索前三级 `ST_Covers` 空间过滤（跨区误召回 `51.88% → 0.0%`）、（2）`compliance_mode` 强制证据绑定并将拒绝事件写入 `EvidenceLedger`、（3）`GeometryRefStore` 权威元数据优先于 LLM 传参、以及（4）表格/LaTeX/分级参数接地与红线禁缓冲硬守卫，在运行中实地触发 5 项任务共 6 次拦截自纠，实现 **`100.0% (18/18)`** 合规判定准确率、**`100.0% (14/14)`** 参数准确率与 **`0.0%`** 越界执行/幻觉率。
+5. **Q5：M3 相比无守卫的 M2 平均耗时多了约 12.3 秒（`38.92s` vs `26.62s`），这笔延迟开销是否值得？前期遇到的复杂多约束超时问题如何解决？**
+   - **答**：值得且完全可控。多出的约 12 秒主要来自两项确定性安全成本：① 对抗任务中被守卫拦截后的自纠重规划步数；② 发布前的 `GroundingReviewer` 单元级证据审查。前期早期版本在 `T03_multi_constraint` 上曾因单阶段 60s 硬超时与串行调用触发 `resource_fuse`，后续通过混合同轮调度（N 只读 + 1 浏览器并行）、跨浏览器续传 KV 前缀缓存持久化、`EvidenceLedger` 坐标去噪、单阶段 90s（`httpx` 120s）保护与增量 Patch `answer_repair`，已将平均耗时由 `78.36s` 提速 **2.0×** 降至 `38.92s`，`T03_multi_constraint` 现可在 `40.25s` 内满分通过，以可控延迟换取了越界/幻觉率从 `22.2%` 归零至 `0.0%`。
 6. **Q6：为什么采用 `WGS84 geography` 测地面积，而不是将全库强制转换为某一个 `CGCS2000` 高斯-克吕格平面坐标系？**
    - **答**：本系统支持全国多省区跨分带检索与预审，若全库统一采用单一中央子午线平面投影，跨省（如北京 117°E 与成都 105°E）会产生严重的投影长度与面积变形。实验三在全国 5 个代表分带点位的实测表明，`WGS84 geography` 与当地法定 `CGCS2000` 3° 带投影的最大相对误差仅 `0.4599%`（中心带周边 `<0.09%`），完全满足前期辅助预审精度要求，同时规避了人工频繁切带带来的工程复杂度。
 7. **Q7：如果用户提示或上游数据故意绕过，把“高速公路”伪装成“乡道”传入 `create_buffer`，你的守卫能防住吗？**

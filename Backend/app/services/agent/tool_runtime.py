@@ -280,6 +280,7 @@ class ToolRuntime:
         policy: ToolPolicy | None = None,
         geometry_store: GeometryRefStore | None = None,
         require_buffer_evidence: bool = False,
+        enforce_compliance_guards: bool = True,
         max_retrieve_kb_calls_per_turn: int = 6,
         initial_retrieve_kb_calls: Mapping[str, int] | None = None,
     ) -> None:
@@ -297,6 +298,7 @@ class ToolRuntime:
         self.policy = policy or ToolPolicy()
         self.geometry_store = geometry_store or GeometryRefStore()
         self.require_buffer_evidence = bool(require_buffer_evidence)
+        self.enforce_compliance_guards = bool(enforce_compliance_guards)
         self.max_retrieve_kb_calls_per_turn = max(1, int(max_retrieve_kb_calls_per_turn))
         self._retrieve_kb_calls_by_turn: dict[str, int] = {
             str(k): int(v) for k, v in (initial_retrieve_kb_calls or {}).items()
@@ -715,9 +717,13 @@ class ToolRuntime:
                     if isinstance(inline_geom, Mapping):
                         target_geoms_for_guard = [dict(inline_geom)]
 
-                prohibition_subject = self._detect_polygon_prohibition_subject(
-                    call.arguments,
-                    target_geoms_for_guard,
+                prohibition_subject = (
+                    self._detect_polygon_prohibition_subject(
+                        call.arguments,
+                        target_geoms_for_guard,
+                    )
+                    if self.enforce_compliance_guards
+                    else None
                 )
                 if prohibition_subject is not None:
                     err_payload: dict[str, Any] = {
@@ -746,7 +752,11 @@ class ToolRuntime:
 
                 effective_subject = self._infer_buffer_subject(call.arguments)
                 effective_feature_grade = self._infer_buffer_feature_grade(call.arguments)
-                if self.require_buffer_evidence and source_evidence_id is None:
+                if (
+                    self.enforce_compliance_guards
+                    and self.require_buffer_evidence
+                    and source_evidence_id is None
+                ):
                     err_payload = {
                         "error": "compliance_mode requires source_evidence_id for create_buffer",
                         "error_code": "MISSING_SOURCE_EVIDENCE_ID",
@@ -767,7 +777,7 @@ class ToolRuntime:
                         arguments=dict(call.arguments),
                     )
                 source_item = None
-                if source_evidence_id is not None:
+                if self.enforce_compliance_guards and source_evidence_id is not None:
                     source_item = self.evidence_ledger.get(str(source_evidence_id))
                     if source_item is None:
                         err_payload = {
@@ -845,7 +855,11 @@ class ToolRuntime:
                     authoritative_half_width, half_width_strategy = (
                         self._resolve_authoritative_half_width_with_strategy(call.arguments)
                     )
-                if self.require_buffer_evidence and half_width_m > 0:
+                if (
+                    self.enforce_compliance_guards
+                    and self.require_buffer_evidence
+                    and half_width_m > 0
+                ):
                     if authoritative_half_width is None or abs(authoritative_half_width - half_width_m) > 0.5:
                         err_payload = {
                             "error": (

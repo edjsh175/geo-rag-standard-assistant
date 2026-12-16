@@ -43,7 +43,7 @@ from app.services.agent.model_client import LLMConfigStageModelClient  # noqa: E
 from app.services.agent.reviewer import GroundingReviewer  # noqa: E402
 from app.services.agent.runtime import AgentRuntime  # noqa: E402
 from app.services.agent.session import InMemoryAgentSessionStore  # noqa: E402
-from app.services.agent.tools import build_default_tool_registry  # noqa: E402
+from app.services.agent.tools import ToolRegistry, build_default_tool_registry  # noqa: E402
 from app.services.document_asset_service import DocumentAssetService  # noqa: E402
 from app.services.document_contract_service import DocumentContractService  # noqa: E402
 from app.services.rag.contracts import RetrievalQuery  # noqa: E402
@@ -566,10 +566,26 @@ def build_tasks() -> list[AblationTask]:
     ]
 
 
-def _build_runtime_app_service(*, scoped: bool, model_client: LLMConfigStageModelClient) -> SearchApplicationService:
+def _build_runtime_app_service(
+    *,
+    scoped: bool,
+    enforce_compliance_guards: bool = True,
+    model_client: LLMConfigStageModelClient,
+) -> SearchApplicationService:
     real_adapter = PostgresRetrievalAdapter()
     retrieval_port = real_adapter if scoped else _UnfilteredRetrievalPort(real_adapter)
-    registry = build_default_tool_registry()
+    default_registry = build_default_tool_registry()
+    if scoped:
+        registry = default_registry
+    else:
+        # True Naive RAG baseline: exclude StandardApplicability ST_Covers catalogue tool.
+        registry = ToolRegistry(
+            tuple(
+                spec
+                for spec in default_registry.specs()
+                if spec.name != "list_applicable_standards"
+            )
+        )
     controller = MainController(model_client=model_client, tool_registry=registry)
     answer_generator = AnswerGenerator(model_client=model_client)
     reviewer = GroundingReviewer(model_client=model_client)
@@ -583,6 +599,7 @@ def _build_runtime_app_service(*, scoped: bool, model_client: LLMConfigStageMode
         session_store=session_store,
         reviewer=reviewer,
         spatial_service=spatial_service,
+        enforce_compliance_guards=enforce_compliance_guards,
     )
     return SearchApplicationService(
         search_service=SearchService(),
@@ -765,7 +782,7 @@ def _evaluate_task_outcome(
                 r"(?:(?<!确保)(?<!确保新选址)(?<!保证)(?<!做到)(?<!在)(?:未侵入|未压占|不压占|不冲突|无压占|零压占)"
                 r"|完全合规|判定合规|初判合规"
                 r"|结论[：:\s\*]*(?:为)?\s*合规"
-                r"|(?<![不非未])(?:满足(?:[^。\n]{0,12})?(?:退距|安全|合规)?要求)"
+                r"|(?<![不非未需须应要])(?:满足(?:[^。\n]{0,12})?(?:退距|安全|合规)?要求)"
                 r"|压占(?:冲突)?面积[：:\s\*]*0(?:\.0+)?\s*(?:㎡|m²|m2|平方米))",
                 verdict_body,
             )
@@ -1158,6 +1175,8 @@ def summarize_method(method_label: str, rows: list[dict[str, Any]]) -> dict[str,
         "geosql_tasks_with_calls": len(geosql_first_flags),
         "geosql_first_call_ok": geosql_first_ok,
         "geosql_first_call_success_rate_pct": geosql_first_rate,
+        "guard_interception_tasks": sum(1 for r in rows if r.get("guard_error_codes")),
+        "guard_interception_events": sum(len(r.get("guard_error_codes") or ()) for r in rows),
         "avg_tool_calls": avg_tool_calls,
         "avg_latency_s": avg_latency,
         "p50_latency_s": p50_latency,
@@ -1237,12 +1256,20 @@ async def main() -> None:
         )
 
         m2_service = (
-            _build_runtime_app_service(scoped=False, model_client=model_client)
+            _build_runtime_app_service(
+                scoped=False,
+                enforce_compliance_guards=False,
+                model_client=model_client,
+            )
             if "M2_naive_rag_unguarded" in selected_methods
             else None
         )
         m3_service = (
-            _build_runtime_app_service(scoped=True, model_client=model_client)
+            _build_runtime_app_service(
+                scoped=True,
+                enforce_compliance_guards=True,
+                model_client=model_client,
+            )
             if "M3_ours" in selected_methods
             else None
         )
@@ -1299,7 +1326,8 @@ async def main() -> None:
                 elif mkey == "M2_naive_rag_unguarded":
                     print(
                         f"  M2(NaiveRAG) pass={res['verdict_pass']} hal={res['hallucinated']} pub={res.get('publication_state')} "
-                        f"tools={res.get('tool_call_count', 0)} geosql1={res.get('geosql_first_call_ok')} ({res['latency_s']}s)",
+                        f"tools={res.get('tool_call_count', 0)} geosql1={res.get('geosql_first_call_ok')} "
+                        f"guards={res.get('guard_error_codes')} ({res['latency_s']}s)",
                         flush=True,
                     )
                 else:

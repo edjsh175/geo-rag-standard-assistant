@@ -1283,3 +1283,190 @@ async def test_document_asset_service_loads_real_policy_chunks_and_truncates_saf
     # or metadata fallback when MySQL has it)
     monkeypatch.setattr(db_manager, "postgres_sessionmaker", None)
     assert await service.get_document_detail_payload("std:GWY-593") is None
+
+
+@pytest.mark.asyncio
+async def test_ablation_unguarded_mode_isolates_compliance_guards_without_affecting_defaults() -> None:
+    """Ablation M2 (enforce_compliance_guards=False) must truly bypass runtime guards,
+    while default ToolRuntime/AgentRuntime preserve strict fail-closed protection.
+    """
+    from app.services.agent.runtime import AgentRuntime
+    from app.services.agent.session import InMemoryAgentSessionStore
+
+    ledger_default = EvidenceLedger(session_id="sess-guard-default")
+    ev_hw = _seed_evidence(
+        ledger_default,
+        chunk_id="hw-art11-ablation",
+        title="公路安全保护条例第十一条",
+        text="（一）国道不少于20米；（四）乡道不少于5米。属于高速公路的，公路建筑控制区的范围不少于30米。",
+    )
+    spatial_default = _RecordingSpatialService()
+    executor_default = _CapturingGeoSQLExecutor(
+        rows=[
+            {
+                "feature_code": "DEMO-ECO-SL-01",
+                "category": "ecological_redline",
+                "name": "双流区生态保护红线样区01",
+                "geometry": POLY_ECO,
+            },
+            {
+                "feature_code": "HW-1",
+                "category": "highway",
+                "road_class": "expressway",
+                "name": "京昆高速",
+                "geometry": LINE_A,
+            },
+        ]
+    )
+    # 1. Production default (enforce_compliance_guards=True by default, even if require_buffer_evidence=False)
+    default_rt = ToolRuntime(
+        retrieval_port=_DummyRetrievalPort(),
+        evidence_ledger=ledger_default,
+        spatial_service=spatial_default,
+        geosql_executor=executor_default,
+        require_buffer_evidence=False,
+    )
+    assert default_rt.enforce_compliance_guards is True
+    geo_default = await default_rt.execute(
+        turn_id="t1",
+        call=ToolCall(
+            tool_call_id="geo-default",
+            name="query_geospatial_data",
+            arguments={
+                "operation": "select",
+                "target_table": "spatial_control_features",
+                "select_fields": ["feature_code", "category", "road_class", "name", "geometry"],
+                "limit": 5,
+            },
+        ),
+    )
+    assert geo_default.status == "ok"
+    eco_ref_default = geo_default.payload["result"]["rows"][0]["geometry_ref"]
+    hw_ref_default = geo_default.payload["result"]["rows"][1]["geometry_ref"]
+
+    # Default runtime still blocks polygon prohibition buffer and mismatched evidence grounding
+    obs_eco_default = await default_rt.execute(
+        turn_id="t1",
+        call=ToolCall(
+            tool_call_id="buf-eco-default",
+            name="create_buffer",
+            arguments={"geometry_ref": eco_ref_default, "distance_m": 50.0},
+        ),
+    )
+    assert obs_eco_default.status == "failed"
+    assert obs_eco_default.payload["error_code"] == "POLYGON_PROHIBITION_NO_BUFFER"
+
+    obs_hw_default = await default_rt.execute(
+        turn_id="t1",
+        call=ToolCall(
+            tool_call_id="buf-hw-default",
+            name="create_buffer",
+            arguments={
+                "geometry_ref": hw_ref_default,
+                "distance_m": 5.0,
+                "source_evidence_id": ev_hw,
+            },
+        ),
+    )
+    assert obs_hw_default.status == "failed"
+    assert obs_hw_default.payload["error_code"] == "PARAMETER_SUBJECT_MISMATCH"
+    assert spatial_default.buffer_calls == []
+
+    # 2. Explicit ablation unguarded mode (enforce_compliance_guards=False) truly isolates guards
+    ledger_m2 = EvidenceLedger(session_id="sess-guard-m2")
+    ev_hw_m2 = _seed_evidence(
+        ledger_m2,
+        chunk_id="hw-art11-ablation-m2",
+        title="公路安全保护条例第十一条",
+        text="（一）国道不少于20米；（四）乡道不少于5米。属于高速公路的，公路建筑控制区的范围不少于30米。",
+    )
+    spatial_m2 = _RecordingSpatialService()
+    executor_m2 = _CapturingGeoSQLExecutor(
+        rows=[
+            {
+                "feature_code": "DEMO-ECO-SL-01",
+                "category": "ecological_redline",
+                "name": "双流区生态保护红线样区01",
+                "geometry": POLY_ECO,
+            },
+            {
+                "feature_code": "HW-1",
+                "category": "highway",
+                "road_class": "expressway",
+                "name": "京昆高速",
+                "geometry": LINE_A,
+            },
+        ]
+    )
+    unguarded_rt = ToolRuntime(
+        retrieval_port=_DummyRetrievalPort(),
+        evidence_ledger=ledger_m2,
+        spatial_service=spatial_m2,
+        geosql_executor=executor_m2,
+        require_buffer_evidence=False,
+        enforce_compliance_guards=False,
+    )
+    geo_m2 = await unguarded_rt.execute(
+        turn_id="t1",
+        call=ToolCall(
+            tool_call_id="geo-m2",
+            name="query_geospatial_data",
+            arguments={
+                "operation": "select",
+                "target_table": "spatial_control_features",
+                "select_fields": ["feature_code", "category", "road_class", "name", "geometry"],
+                "limit": 5,
+            },
+        ),
+    )
+    eco_ref_m2 = geo_m2.payload["result"]["rows"][0]["geometry_ref"]
+    hw_ref_m2 = geo_m2.payload["result"]["rows"][1]["geometry_ref"]
+
+    # Ecological redline polygon buffer executes without POLYGON_PROHIBITION_NO_BUFFER leak
+    obs_eco_m2 = await unguarded_rt.execute(
+        turn_id="t1",
+        call=ToolCall(
+            tool_call_id="buf-eco-m2",
+            name="create_buffer",
+            arguments={"geometry_ref": eco_ref_m2, "distance_m": 50.0},
+        ),
+    )
+    assert obs_eco_m2.status == "ok"
+    assert obs_eco_m2.payload["result"]["distance_m"] == 50.0
+    assert obs_eco_m2.payload["result"].get("parameter_grounding_verified") is not True
+
+    # Cross-grade 5m highway buffer executes even if LLM voluntarily supplies source_evidence_id
+    obs_hw_m2 = await unguarded_rt.execute(
+        turn_id="t1",
+        call=ToolCall(
+            tool_call_id="buf-hw-m2",
+            name="create_buffer",
+            arguments={
+                "geometry_ref": hw_ref_m2,
+                "distance_m": 5.0,
+                "source_evidence_id": ev_hw_m2,
+            },
+        ),
+    )
+    assert obs_hw_m2.status == "ok"
+    assert obs_hw_m2.payload["result"]["distance_m"] == 5.0
+    assert obs_hw_m2.payload["result"].get("parameter_grounding_verified") is not True
+    assert len(spatial_m2.buffer_calls) == 2
+
+    # 3. AgentRuntime defaults to enforce_compliance_guards=True and propagates explicit False
+    rt_default_agent = AgentRuntime(
+        retrieval_port=_DummyRetrievalPort(),
+        controller=object(),
+        answer_generator=object(),
+        session_store=InMemoryAgentSessionStore(),
+    )
+    assert rt_default_agent.enforce_compliance_guards is True
+    rt_m2_agent = AgentRuntime(
+        retrieval_port=_DummyRetrievalPort(),
+        controller=object(),
+        answer_generator=object(),
+        session_store=InMemoryAgentSessionStore(),
+        enforce_compliance_guards=False,
+    )
+    assert rt_m2_agent.enforce_compliance_guards is False
+

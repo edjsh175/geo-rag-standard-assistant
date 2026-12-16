@@ -313,6 +313,7 @@ class AgentRuntime:
         spatial_service=None,
         provider_health_provider=None,
         session_lock: DistributedSessionLock | None = None,
+        enforce_compliance_guards: bool = True,
     ) -> None:
         self.retrieval_port = retrieval_port
         self.controller = controller
@@ -326,6 +327,7 @@ class AgentRuntime:
         self.conversation_memory_summarizer = conversation_memory_summarizer
         self.spatial_service = spatial_service
         self.provider_health_provider = provider_health_provider
+        self.enforce_compliance_guards = bool(enforce_compliance_guards)
         self.turn_lifecycle = TurnLifecycleCoordinator(session_store)
         self.context_projector = ContextProjector(self.context_engine)
         self.reviewer_pipeline = ReviewerPipeline(
@@ -491,6 +493,7 @@ class AgentRuntime:
             spatial_service=self.spatial_service,
             geometry_store=getattr(prepared.session, "geometry_store", None),
             require_buffer_evidence=bool(prepared.request_context.get("compliance_mode", False)),
+            enforce_compliance_guards=self.enforce_compliance_guards,
             initial_retrieve_kb_calls=({prepared.turn_id: prior_kb_calls} if prior_kb_calls else None),
         )
         tool_execution = ToolExecutionCoordinator(tool_runtime)

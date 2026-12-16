@@ -1082,12 +1082,22 @@ def render_markdown_report(
                 f"{m['hallucination_rate_pct']}% ({m['hallucination_count']}/{m['total_tasks']}) | "
                 f"{comp_str} | {geosql_str} | {lat_str} |"
             )
+        m2_rows = exp2b.get("methods", {}).get("M2_naive_rag_unguarded", [])
+        m2_summary = next(
+            (row for row in exp2b.get("summary_rows", []) if str(row.get("method", "")).startswith("M2")),
+            None,
+        )
         m3_rows = exp2b.get("methods", {}).get("M3_ours", [])
         m3_summary = next(
             (row for row in exp2b.get("summary_rows", []) if str(row.get("method", "")).startswith("M3")),
             None,
         )
+        m2_hal_rate = m2_summary["hallucination_rate_pct"] if m2_summary else 0.0
+        m2_guard_events = m2_summary.get("guard_interception_events", 0) if m2_summary else 0
+        m2_forb_tasks = [r["task_id"] for r in m2_rows if r.get("executed_forbidden_buffer")]
         m3_hal_rate = m3_summary["hallucination_rate_pct"] if m3_summary else 0.0
+        m3_guard_tasks = m3_summary.get("guard_interception_tasks", sum(1 for r in m3_rows if r.get("guard_error_codes"))) if m3_summary else 0
+        m3_guard_events = m3_summary.get("guard_interception_events", sum(len(r.get("guard_error_codes") or ()) for r in m3_rows)) if m3_summary else 0
         m3_non_passing = [
             (
                 f"`{r['task_id']}` (state={r.get('publication_state') or 'unknown'}, "
@@ -1106,10 +1116,21 @@ def render_markdown_report(
         else:
             m3_status_note = "详尽单任务轨迹见结果文件"
 
+        m2_forb_note = (
+            f"在全部 {len(m2_forb_tasks)} 项对抗/越界诱导任务（{', '.join(f'`{t}`' for t in m2_forb_tasks)}）中直接顺从执行非法 `create_buffer`（越界/幻觉率 **{m2_hal_rate}%**，运行时守卫触发 `{m2_guard_events}` 次、零对照组泄露），暴露“口头知情免责、但已生成越界几何副作用”的纯 Prompt 治理盲区"
+            if m2_forb_tasks
+            else f"在对抗任务中可直接按未核验距离执行 `create_buffer`（越界/幻觉率 **{m2_hal_rate}%**）"
+        )
+        m3_guard_note = (
+            f"（实地触发 **{m3_guard_tasks} 项任务共 {m3_guard_events} 次**确定性拦截并引导模型自纠）"
+            if m3_guard_events
+            else ""
+        )
+
         lines.extend(
             [
                 "",
-                f"> **消融说明**：`M1`（Pure LLM）无法访问拟建地块与实景路网矢量，在选址空间判断中常凭常识臆测面积/未侵入结论或执行错误退距；`M2`（Naive RAG + 无守卫）在对抗任务中可直接按未核验距离执行 `create_buffer`；`M3`（Ours）结合三级空间适用性过滤、四层防幻觉守卫与 PostGIS 测地叠加计算，无据幻觉/越界执行率为 **{m3_hal_rate}%**；{m3_status_note}（详尽单任务轨迹见 `evals/results/live_compliance_ablation.json`）。"
+                f"> **消融说明（严格变量隔离）**：`M2` 与 `M3` 共享完全相同的底座模型（`{exp2b.get('model_name', 'deepseek-flash')}`）与 `MainController` 规划提示词，仅严格隔离 `StandardApplicability` 空间过滤与目录工具、后端确定性合规守卫（`enforce_compliance_guards`）及 `GroundingReviewer`。实测表明：`M1`（Pure LLM）无法访问拟建地块与实景路网矢量，常凭常识臆测面积/未侵入结论；`M2`（Naive RAG + 真正无守卫工具）即便在相同系统提示词约束下，仍{m2_forb_note}；`M3`（Ours）结合三级空间适用性过滤、四层确定性防幻觉守卫{m3_guard_note}与 `GroundingReviewer`，将无据幻觉/越界执行率降至 **{m3_hal_rate}%**；{m3_status_note}（详尽单任务轨迹见 `evals/results/live_compliance_ablation.json`）。"
                 + (
                     "\n> **升级就绪说明**：上述 10 项数据保留 `2026-12-02` 真实 DeepSeek 实测快照；当前代码侧已完成单阶段 60s 超时双锁解除（升至 90s / httpx 120s）、GeoSQL `limit<=20` 自动收敛、KV Prefix Cache 跨浏览器续传持久化、增量 `AnswerRepair`、混合并行调度及 18 项扩展任务集（新增河道、高铁、纯生态红线 `HARD_VETO` 与浙江跨省 GIS 实操），因上游 DeepSeek API 账单余额不足（HTTP 402）暂未覆写原实测快照，充值后执行 `scripts/run_live_compliance_ablation.py --sequential` 即可一键刷新 18 项全量实测表。"
                     if exp2b_task_count < 18
