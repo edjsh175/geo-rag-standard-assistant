@@ -16,6 +16,10 @@ from uuid import uuid4
 from app.services.agent.answer_generator import GeneratedAnswer
 from app.services.agent.contracts import FrozenEvidenceSnapshot, MapAction
 from app.services.agent.events import AgentEvent
+from app.services.agent.orchestration.browser_continuation import (
+    CONTROLLER_PREFIX_STATE_CONTEXT_KEY,
+    sanitize_controller_prefix_state,
+)
 from app.services.agent.orchestration.compat import supported_kwargs
 from app.services.agent.publication import (
     BrowserToolExecutionRequired,
@@ -69,6 +73,18 @@ class TurnExecutionContext:
     answer_requirements: tuple[str, ...] = ()
     answer_mode: str | None = None
     _controller_prefix_state: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.effective_request_context, Mapping)
+            and CONTROLLER_PREFIX_STATE_CONTEXT_KEY in self.effective_request_context
+        ):
+            cleaned_context = dict(self.effective_request_context)
+            raw_prefix_state = cleaned_context.pop(CONTROLLER_PREFIX_STATE_CONTEXT_KEY, None)
+            self.effective_request_context = cleaned_context
+            restored = sanitize_controller_prefix_state(raw_prefix_state)
+            if restored:
+                self._controller_prefix_state = restored
 
     async def persist_turn_event(self, event: AgentEvent) -> AgentEvent:
         persisted = await self.runtime._persist_event(self.request.principal_id, event)
@@ -217,12 +233,22 @@ class TurnExecutionContext:
         )
 
     async def project_context(self) -> Any:
+        projected_request_context = (
+            {
+                k: v
+                for k, v in self.effective_request_context.items()
+                if k != CONTROLLER_PREFIX_STATE_CONTEXT_KEY
+            }
+            if isinstance(self.effective_request_context, Mapping)
+            and CONTROLLER_PREFIX_STATE_CONTEXT_KEY in self.effective_request_context
+            else self.effective_request_context
+        )
         turn_projection = self.runtime.context_projector.project_controller(
             session=self.session,
             principal_id=self.request.principal_id,
             turn_id=self.turn_id,
             question=self.question,
-            request_context=self.effective_request_context,
+            request_context=projected_request_context,
             registry=self.registry,
             provider_health=self.provider_health,
             reviewer_enabled=self.reviewer_enabled,
@@ -610,6 +636,18 @@ class TurnExecutionContext:
                     },
                 )
             )
+            pending_request_context = {
+                k: v
+                for k, v in dict(self.effective_request_context).items()
+                if k != CONTROLLER_PREFIX_STATE_CONTEXT_KEY
+            }
+            exported_prefix_state = sanitize_controller_prefix_state(
+                self._controller_prefix_state
+            )
+            if exported_prefix_state:
+                pending_request_context[CONTROLLER_PREFIX_STATE_CONTEXT_KEY] = (
+                    exported_prefix_state
+                )
             self.session.pending_browser_execution = PendingBrowserExecution(
                 token=continuation_token,
                 question=self.question,
@@ -618,7 +656,7 @@ class TurnExecutionContext:
                 tool_call_id=call.tool_call_id,
                 tool_name=tool_name,
                 observations=tuple(self.observations[:-1]),
-                request_context=dict(self.effective_request_context),
+                request_context=pending_request_context,
                 reviewer_enabled=self.reviewer_enabled,
                 thinking=self.thinking,
                 max_steps=self.max_steps,

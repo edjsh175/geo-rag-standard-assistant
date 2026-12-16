@@ -38,7 +38,7 @@ class LLMStagePolicy:
             timeout_seconds = 12.0
         elif stage in {"answer_generation", "reviewer"}:
             reasoning = False
-            timeout_seconds = 60.0
+            timeout_seconds = 90.0
         else:
             raise ValueError(f"unknown LLM stage: {stage}")
 

@@ -52,13 +52,36 @@ def _strip_large_geometry(value: Any) -> Any:
 def _compact_observation_content(obs: ToolObservation) -> str:
     """Serialize a ToolObservation while stripping large geometry blobs covered by geometry_ref."""
     payload = dict(obs.payload) if isinstance(obs.payload, Mapping) else {"raw": obs.payload}
+    compacted_payload = (
+        payload
+        if obs.tool_name == "get_feature_geometry"
+        else _strip_large_geometry(payload)
+    )
     compacted = {
         "tool": obs.tool_name,
         "status": obs.status,
         "tool_call_id": obs.tool_call_id,
-        "payload": _strip_large_geometry(payload),
+        "payload": compacted_payload,
     }
-    return json.dumps(compacted, ensure_ascii=False, default=str)
+    return json.dumps(compacted, ensure_ascii=False, default=str, sort_keys=True)
+
+
+def _evidence_item_key(item: Mapping[str, Any], index: int) -> str:
+    evidence_id = item.get("evidence_id")
+    if isinstance(evidence_id, str) and evidence_id:
+        return evidence_id
+    citation_id = item.get("citation_id")
+    if isinstance(citation_id, str) and citation_id:
+        return f"citation:{citation_id}"
+    return f"idx:{index}"
+
+
+def _evidence_items_map(items: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for idx, item in enumerate(items):
+        key = _evidence_item_key(item, idx)
+        mapping[key] = json.dumps(item, ensure_ascii=False, default=str, sort_keys=True)
+    return mapping
 
 
 def _group_observation_batches(observations: Sequence[Any]) -> list[list[Any]]:
@@ -79,18 +102,44 @@ def _build_turn_state_update(
     *,
     prev_snapshot: Mapping[str, Any],
     current_snapshot: Mapping[str, Any],
+    current_catalog_items: Sequence[Mapping[str, Any]] | None = None,
     catalog_header: str,
     control_text: str,
 ) -> str | None:
     """Build a compact trailing state delta containing only fields changed since prev_snapshot."""
     changed_sections: list[str] = []
     if current_snapshot["evidence_text"] != prev_snapshot.get("evidence_text"):
-        changed_sections.append(f"{catalog_header}:\n{current_snapshot['evidence_text']}")
+        prev_items_map = prev_snapshot.get("evidence_items_by_id")
+        current_items_map = current_snapshot.get("evidence_items_by_id")
+        if (
+            isinstance(prev_items_map, Mapping)
+            and isinstance(current_items_map, Mapping)
+            and current_catalog_items is not None
+        ):
+            removed_keys = [key for key in prev_items_map if key not in current_items_map]
+            added_or_changed = [
+                item
+                for idx, item in enumerate(current_catalog_items)
+                if prev_items_map.get(_evidence_item_key(item, idx))
+                != current_items_map.get(_evidence_item_key(item, idx))
+            ]
+            if removed_keys:
+                changed_sections.append(f"{catalog_header}:\n{current_snapshot['evidence_text']}")
+            elif added_or_changed:
+                delta_evidence_text = json.dumps(
+                    added_or_changed,
+                    ensure_ascii=False,
+                    default=str,
+                    sort_keys=True,
+                )
+                changed_sections.append(f"{catalog_header}:\n{delta_evidence_text}")
+        else:
+            changed_sections.append(f"{catalog_header}:\n{current_snapshot['evidence_text']}")
     if current_snapshot["runtime_facts_text"] != prev_snapshot.get("runtime_facts_text"):
         changed_sections.append(f"Runtime Facts:\n{current_snapshot['runtime_facts_text']}")
     if current_snapshot["map_context_json"] != prev_snapshot.get("map_context_json"):
         changed_sections.append(f"Map Context:\n{current_snapshot['map_context_json']}")
-    if current_snapshot["control_actions"] != prev_snapshot.get("control_actions"):
+    if list(current_snapshot["control_actions"]) != list(prev_snapshot.get("control_actions") or ()):
         actions_label = ", ".join(current_snapshot["control_actions"]) or "None."
         changed_sections.append(f"Available Control Actions: {actions_label}\n{control_text}")
     if not changed_sections:
@@ -218,7 +267,7 @@ class MainController:
                     f"- {c.name}: {c.purpose}\n"
                     f"  When to use: {c.use_when}\n"
                     f"  Avoid when: {c.avoid_when}\n"
-                    f"  Schema: {json.dumps(c.input_schema, ensure_ascii=False)}"
+                    f"  Schema: {json.dumps(c.input_schema, ensure_ascii=False, sort_keys=True)}"
                 )
         control_text = "\n".join(control_actions_text_parts) if control_actions_text_parts else "None."
 
@@ -227,12 +276,18 @@ class MainController:
             action_state.available_capabilities,
         ) + control_action_tool_schemas(action_state)
 
+        raw_catalog_items = _thaw(tuple(effective_evidence_catalog))
+        catalog_items: list[dict[str, Any]] = [
+            dict(item) if isinstance(item, Mapping) else {"value": item}
+            for item in raw_catalog_items
+        ]
         evidence_text = json.dumps(
-            _thaw(tuple(effective_evidence_catalog)),
+            raw_catalog_items,
             ensure_ascii=False,
             default=str,
             sort_keys=True,
         )
+        evidence_items_by_id = _evidence_items_map(catalog_items)
 
         runtime_facts_text = (
             json.dumps(effective_runtime_facts, ensure_ascii=False, default=str, sort_keys=True)
@@ -246,7 +301,7 @@ class MainController:
             else "None."
         )
 
-        control_actions_sig = tuple(sorted(action_state.available_control_actions))
+        control_actions_sig = sorted(action_state.available_control_actions)
 
         clarify_instruction = ""
         if CLARIFY_ACTION in action_state.available_control_actions:
@@ -265,7 +320,7 @@ class MainController:
             f"1. Control Actions:\n{control_text}\n\n"
             f"2. Executable Capabilities (Tools):\n{tools_text}\n\n"
             "Rules:\n"
-            "- STRICT PROTOCOL: Every planning step MUST emit native tool call(s) via `tool_calls` (never return 0 tool calls / plain-text answer). Emit strictly ONE tool call per step for control actions, browser tools, or side-effecting tools; independent read-only non-browser server tools may be called in parallel when needed. When ready to answer with evidence, call `compose_answer`; when evidence is missing after retrieval, call `limitation`; for non-knowledge chat, call `direct_answer`.\n"
+            "- STRICT PROTOCOL: Every planning step MUST emit native tool call(s) via `tool_calls` (never return 0 tool calls / plain-text answer). Emit strictly ONE tool call per step for control actions or server-side side-effecting tools, and NEVER emit 2+ browser tools or 2+ side-effecting tools in the same step. When multiple independent read-only operations are needed (e.g., calling retrieve_kb and query_geospatial_data together, computing spatial_overlay intersection and difference together, or pairing independent read-only server tools with at most ONE browser tool such as retrieve_kb + get_feature_geometry), you are encouraged to emit them in parallel in the same planning step. When ready to answer with evidence, call `compose_answer`; when evidence is missing after retrieval, call `limitation`; for non-knowledge chat, call `direct_answer`.\n"
             "- Use the model's native tool-calling channel for every action. Do not encode any Controller action as JSON text.\n"
             "- When the user explicitly requests invoking an action or testing an operation with specific parameters (such as a file_ref, layer_ref, feature_ref, coordinates, or adcode), execute the corresponding tool call with those exact arguments first and report the observed outcome; do not preemptively refuse or answer without invoking the tool.\n"
             "- For layer feature inspection, use inspect_layer_features with a layer_ref from user_layers and the requested offset/limit pagination parameters.\n"
@@ -277,9 +332,9 @@ class MainController:
             "- For standard-driven site selection compliance review (建设项目选址合规审查 / 退距压占核查): "
             "(1) Ensure the proposed site geometry is available: if the user uploaded a file in available_files not yet imported, call import_vector_dataset -> inspect_layer_features -> get_feature_geometry (if already imported in user_layers, go straight to inspect_layer_features / get_feature_geometry); "
             "(2) Call retrieve_kb to retrieve the applicable setback/control-zone standard clause and note its exact distance_m and evidence_id; "
-            "(3) Call query_geospatial_data on target_table=\"spatial_control_features\" with operation=\"distance\" (e.g. distance_m=200), select_fields=[\"feature_code\",\"name\",\"category\",\"road_class\",\"geometry\"], and spatial={\"geometry\": site_geom, \"distance_m\": 200} to fetch nearby highways/rivers/railways/pipelines/redlines (each returned row carries a compact geometry_ref handle); "
-            "(4) Distinguish geometry types before buffering: for linear or point setback features (highway, river, railway, pipeline), call create_buffer preferring per-row geometry_ref (or geometry_refs=[...] grouping ONLY same-category features via ST_Union, never mixing categories) with distance_m=<exact threshold from retrieved standard>, source_evidence_id=<evidence_id from retrieved standard>, and constraint_subject=<controlled object/grade such as expressway, provincial, river>; for Polygon prohibition zones (such as ecological_redline / 生态保护红线 or existing Polygon control zones), do NOT call create_buffer unless a standard explicitly mandates an external setback—use spatial_overlay(intersection/difference) directly on the Polygon geometry_ref; "
-            "(5) Call spatial_overlay preferring geometry_ref handles (e.g. left={\"geometry\": site_geom}, right={\"geometry_ref\": buffer_or_zone_ref}) with operation=\"intersection\" to compute overlap_area_m2 / overlap_ratio_pct / net_usable_area_m2, and if overlapping call spatial_overlay with operation=\"difference\" to obtain the net usable geometry; "
+            "(3) Call query_geospatial_data on target_table=\"spatial_control_features\" with operation=\"distance\" (NEVER use operation=\"nearest\" on a Polygon site—'nearest' only accepts Point geometry), limit=20 (whenever select_fields includes \"geometry\", limit MUST be <= 20), select_fields=[\"feature_code\",\"name\",\"category\",\"road_class\",\"geometry\"], and spatial={\"geometry\": site_geom, \"distance_m\": 500} (recommended distance_m=500 to cover compliant sites 200m+ away) to fetch nearby highways/rivers/railways/pipelines/redlines (each returned row carries a compact geometry_ref handle); "
+            "(4) Distinguish geometry types before buffering: for linear or point setback features (highway, river, railway, pipeline), call create_buffer preferring per-row geometry_ref (or geometry_refs=[...] grouping ONLY same-category features via ST_Union, never mixing categories) with distance_m=<exact threshold from retrieved standard>, source_evidence_id=<evidence_id from retrieved standard>, and constraint_subject=<controlled object/grade such as expressway, provincial, river>; for Polygon rigid prohibition zones (such as ecological_redline / 生态保护红线 or existing Polygon control zones), NEVER call create_buffer—go straight to spatial_overlay(intersection/difference) directly on the Polygon geometry_ref; "
+            "(5) Call spatial_overlay preferring geometry_ref handles (e.g. left={\"geometry_ref\": site_geometry_ref} or left={\"geometry\": site_geom}, right={\"geometry_ref\": buffer_or_zone_ref}) with operation=\"intersection\" to compute overlap_area_m2 / overlap_ratio_pct / net_usable_area_m2, and if overlapping call spatial_overlay with operation=\"difference\" to obtain the net usable geometry (when both are needed for independent operands, emit intersection and difference in parallel); "
             "(6) Call render_geojson_layer preferring geometry_ref handles (or layers=[...] batching all compliance layers in one call) to visualize results using semantic name prefixes so the 2D workbench groups them cleanly: \"[管控带] <feature>\" (stroke #f59e0b, fill #fbbf24 opacity 0.25), \"[压占冲突] <feature>\" (stroke #dc2626, fill #ef4444 opacity 0.45, when overlapping), and \"[合规净用地] <site>\" (stroke #16a34a, fill #22c55e opacity 0.30); "
             "(7) Never repeat an identical query_geospatial_data, create_buffer, spatial_overlay, or render_geojson_layer call when an ok/browser_succeeded observation with the same arguments already exists in the current turn. Once render_geojson_layer returns browser_succeeded, move straight to compose_answer (selecting BOTH the retrieved standard evidence_id(s) AND the PostGIS buffer/overlay evidence_id(s), reporting exact area metrics and citations) unless another missing constraint from the user request remains.\n"
             "- To finalize a knowledge answer, call compose_answer with answer_kind=knowledge_answer and selected_evidence_ids=[...].\n"
@@ -325,45 +380,53 @@ class MainController:
 
         current_state_snapshot = {
             "evidence_text": evidence_text,
+            "evidence_items_by_id": evidence_items_by_id,
             "runtime_facts_text": runtime_facts_text,
             "map_context_json": map_context_json,
-            "control_actions": control_actions_sig,
+            "control_actions": list(control_actions_sig),
         }
         if prefix_state is not None:
             if "system_prompt" not in prefix_state:
                 prefix_state["system_prompt"] = system_prompt
                 prefix_state["initial_user_content"] = user_content
                 prefix_state["baseline_evidence_text"] = evidence_text
+                prefix_state["baseline_evidence_items_by_id"] = evidence_items_by_id
                 prefix_state["baseline_runtime_facts_text"] = runtime_facts_text
                 prefix_state["baseline_map_context_json"] = map_context_json
-                prefix_state["baseline_control_actions"] = control_actions_sig
+                prefix_state["baseline_control_actions"] = list(control_actions_sig)
                 prefix_state["last_state_snapshot"] = current_state_snapshot
                 prefix_state["state_updates"] = []
             else:
                 prev_snapshot = prefix_state.get("last_state_snapshot") or {
                     "evidence_text": prefix_state.get("baseline_evidence_text", ""),
+                    "evidence_items_by_id": prefix_state.get("baseline_evidence_items_by_id"),
                     "runtime_facts_text": prefix_state.get("baseline_runtime_facts_text", "None."),
                     "map_context_json": prefix_state.get("baseline_map_context_json", "None."),
-                    "control_actions": prefix_state.get("baseline_control_actions", ()),
+                    "control_actions": list(prefix_state.get("baseline_control_actions") or ()),
                 }
                 update_text = _build_turn_state_update(
                     prev_snapshot=prev_snapshot,
                     current_snapshot=current_state_snapshot,
+                    current_catalog_items=catalog_items,
                     catalog_header=catalog_header,
                     control_text=control_text,
                 )
                 if update_text is not None:
                     state_updates = prefix_state.setdefault("state_updates", [])
                     obs_count = len(observations)
-                    if state_updates and state_updates[-1][0] == obs_count:
-                        state_updates[-1] = (obs_count, update_text)
+                    if state_updates and int(state_updates[-1][0]) == obs_count:
+                        state_updates[-1] = [obs_count, update_text]
                     else:
-                        state_updates.append((obs_count, update_text))
+                        state_updates.append([obs_count, update_text])
                     prefix_state["last_state_snapshot"] = current_state_snapshot
 
             effective_system_prompt = prefix_state["system_prompt"]
             effective_initial_user_content = prefix_state["initial_user_content"]
-            state_updates_by_obs_count = dict(prefix_state.get("state_updates") or ())
+            state_updates_by_obs_count = {
+                int(entry[0]): str(entry[1])
+                for entry in (prefix_state.get("state_updates") or ())
+                if isinstance(entry, (list, tuple)) and len(entry) == 2
+            }
         else:
             effective_system_prompt = system_prompt
             effective_initial_user_content = user_content
@@ -392,6 +455,7 @@ class MainController:
                                     dict(getattr(obs, "arguments", {}) or {}),
                                     ensure_ascii=False,
                                     default=str,
+                                    sort_keys=True,
                                 ),
                             },
                         }
@@ -566,7 +630,10 @@ class MainController:
                 registry=self.tool_registry,
             )
 
-        decisions: list[ControllerDecision] = []
+        readonly_server_decisions: list[ControllerDecision] = []
+        browser_decisions: list[ControllerDecision] = []
+        side_effect_count = 0
+
         for tool_call in tool_calls:
             decision = controller_decision_from_tool_call(
                 tool_call,
@@ -575,15 +642,27 @@ class MainController:
             )
             if decision.action != TOOL_CALL_ACTION or not decision.tool:
                 raise ControllerOutputError(
-                    "controller parallel tool calls are only allowed for read-only non-browser server tools "
+                    "controller parallel tool calls cannot mix control actions with tools "
                     f"(received {len(tool_calls)})"
                 )
             spec = self.tool_registry.get(decision.tool)
-            if spec.provider == "browser" or spec.side_effect:
+            if spec.side_effect:
+                side_effect_count += 1
+            if spec.provider == "browser":
+                browser_decisions.append(decision)
+            elif spec.side_effect:
                 raise ControllerOutputError(
-                    "controller parallel tool calls are only allowed for read-only non-browser server tools "
+                    "controller parallel tool calls cannot include side-effecting server tools "
                     f"(received {len(tool_calls)})"
                 )
-            decisions.append(decision)
+            else:
+                readonly_server_decisions.append(decision)
 
-        return replace(decisions[0], parallel_decisions=tuple(decisions))
+        if len(browser_decisions) > 1 or side_effect_count > 1:
+            raise ControllerOutputError(
+                "controller parallel tool calls allow read-only non-browser server tools plus at most "
+                f"one browser tool (no 2+ browser tools or 2+ side-effect tools; received {len(tool_calls)})"
+            )
+
+        ordered_decisions = [*readonly_server_decisions, *browser_decisions]
+        return replace(ordered_decisions[0], parallel_decisions=tuple(ordered_decisions))

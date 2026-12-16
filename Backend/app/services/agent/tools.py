@@ -495,10 +495,18 @@ def _spatial_data_tool_specs() -> tuple[ToolSpec, ...]:
                 "spatial_control_features (selectable: id, feature_code, adcode, category, name, "
                 "road_class, source_dataset, geometry, created_at; "
                 "filterable: id, feature_code, adcode, category, name, road_class, source_dataset, created_at). "
-                "Filterable columns exclude geometry."
+                "Filterable columns exclude geometry. "
+                "CRITICAL CONTRACTS: (1) whenever select_fields includes 'geometry', limit MUST be <= 20 (default 20); "
+                "(2) operation='nearest' ONLY supports Point geometry—for Polygon site queries, ALWAYS use "
+                "operation='distance' instead of 'nearest'; "
+                "(3) operation='distance' MUST supply spatial.distance_m (recommended distance_m=500 when querying "
+                "surrounding compliance control features to cover compliant sites 200m+ away)."
             ),
             input_model=GeoQueryPlan,
-            use_when="需要按属性、空间关系、距离或最近邻查询受控空间数据时调用。",
+            use_when=(
+                "需要按属性、空间关系、距离或最近邻查询受控空间数据时调用；"
+                "查询地块 Polygon 周边控规要素时使用 operation='distance'、distance_m=500 且含 geometry 时 limit<=20。"
+            ),
             result_semantics="返回受限行集并写入 Evidence Ledger；若结果含 geometry，同时返回可渲染 GeoJSON。",
             provider="postgis",
             domain=CapabilityDomain.SPATIAL_DATA,

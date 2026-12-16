@@ -180,7 +180,8 @@ _READABILITY_GUIDANCE = """Answer readability requirements:
 - When Frozen Evidence provides a scope_type or an equivalent scope value (such as national or regional), explain that evidence-backed scope in natural language without guessing it from a standard number or name.
 - Explain counts and coverage accurately: eligible_count is the total number confirmed applicable, distinct from the number shown on the current page; unresolved_count is the number of standards in the library whose applicable scope has not been determined, not the number confirmed applicable in the requested region; coverage_complete describes whether applicable-scope facts are resolved, not whether results are paginated; next_cursor indicates whether another page is available.
 - Treat browser/GIS execution receipts as evidence that an operation ran, never as evidence that a standard applies to a region.
-- Never cite EXECUTION_RECEIPT (source=browser_gis) alone to support a business knowledge or spatial compliance claim; always cite KB_FACT (norms/standards) and/or SPATIAL_FACT (PostGIS computation results) for business and spatial claims.
+- Never cite EXECUTION_RECEIPT (source=browser_gis) alone to support a business knowledge or spatial compliance claim; do not write a business/norm/compliance conclusion unit that cites only EXECUTION_RECEIPT (browser rendering receipt), and always cite KB_FACT (norms/standards) and/or SPATIAL_FACT (PostGIS computation results) for business and spatial claims.
+- When Frozen Evidence indicates a rigid prohibition veto (rigidity_tier="HARD_VETO", e.g., ecological_redline / 生态保护红线压占), explicitly state that the overlap is a rigid prohibition veto (刚性禁建否决项) that cannot be resolved or bypassed by merely deducting the overlapping area.
 - Each unit's text must be a complete Markdown block. Preserve its facts and citation binding; do not claim anything beyond its cited evidence."""
 
 
@@ -217,14 +218,31 @@ class AnswerGenerator:
         execution = stage_policy.for_stage("answer_generation")
         call_id = str(uuid4())
         deadline_at = monotonic() + execution.timeout_seconds
+        protocol_errors: list[str] = []
 
         async def generate_candidate(attempt):
             remaining = deadline_at - monotonic()
             if remaining <= 0:
                 raise TimeoutError("answer generation model call deadline exceeded")
+            attempt_messages = request.messages
+            if attempt.clean_retry and protocol_errors:
+                last_err = protocol_errors[-1]
+                attempt_messages = (
+                    *request.messages,
+                    {
+                        "role": "user",
+                        "content": (
+                            "Protocol Correction Required:\n"
+                            f"Your previous response violated the grounded answer JSON contract: {last_err}.\n"
+                            "Return ONLY valid JSON matching the Output JSON Schema with kind=\"knowledge_answer\" "
+                            "and non-empty units (each unit must have a unique unit_id, non-empty text, and valid "
+                            "citations from Frozen Evidence). Do not include side-effect/control or disallowed fields."
+                        ),
+                    },
+                )
             call = ModelRequest(
                 stage="answer_generation",
-                messages=request.messages,
+                messages=attempt_messages,
                 request_reasoning=(
                     request.request_reasoning
                     if attempt.request_reasoning is None
@@ -251,10 +269,17 @@ class AnswerGenerator:
                 return response.content
             return (await self.model_client.complete(call)).content
 
+        def validate_candidate(content: str | None) -> GeneratedAnswer:
+            try:
+                return self._parse(content, snapshot=snapshot)
+            except ValueError as exc:
+                protocol_errors.append(str(exc))
+                raise
+
         try:
             return await execute_structured_candidate(
                 generate=generate_candidate,
-                validate=lambda content: self._parse(content, snapshot=snapshot),
+                validate=validate_candidate,
             )
         except StructuredCandidateProtocolError as exc:
             raise AnswerGenerationError(
@@ -276,13 +301,21 @@ class AnswerGenerator:
             f"[{item.citation_id}] {item.title} (evidence_class={item.evidence_class}; source={item.source})\n{item.text}"
             for item in snapshot.items
         )
+        immutable_units = list(repair_scope.get("immutable_units") or ())
+        patch_guidance = (
+            "1. PATCH MODE PREFERRED: Output ONLY the revised Editable Units in `units`—do NOT repeat Immutable Units; "
+            "the server will automatically re-insert all Immutable Units byte-for-byte in their original positions "
+            "(returning the full units array with Immutable Units kept byte-for-byte unchanged is also accepted).\n"
+            if immutable_units
+            else "1. Preserved units must keep their exact unit_id, text, and citations.\n"
+        )
         repair_instructions = (
             "You are performing a constrained repair of a previous answer draft.\n"
             f"Repair Contract Version: {repair_scope.get('contract_version')}\n"
-            f"Immutable Units (MUST be preserved exactly, no changes): {repair_scope.get('immutable_units')}\n"
+            f"Immutable Units (MUST be preserved exactly, no changes): {immutable_units}\n"
             f"Editable Units (Must be revised to adhere strictly to Frozen Evidence, or omitted): {json.dumps(repair_scope.get('editable_units'), ensure_ascii=False)}\n"
             "Rules:\n"
-            "1. Preserved units must keep their exact unit_id, text, and citations.\n"
+            f"{patch_guidance}"
             "2. Editable units must only reference allowed evidence from the Frozen Evidence.\n"
             "3. Do not invent new facts or add new units.\n"
             "4. Return only the existing JSON contract: kind='knowledge_answer' and units array; each unit has unit_id, text, and citations. Do not add an answer field.\n"
@@ -307,14 +340,30 @@ class AnswerGenerator:
         call_id = str(uuid4())
         deadline_at = monotonic() + execution.timeout_seconds
         response_schema = self._output_schema(snapshot)
+        protocol_errors: list[str] = []
 
         async def generate_candidate(attempt):
             remaining = deadline_at - monotonic()
             if remaining <= 0:
                 raise TimeoutError("answer generation repair model call deadline exceeded")
+            attempt_messages = messages
+            if attempt.clean_retry and protocol_errors:
+                last_err = protocol_errors[-1]
+                attempt_messages = (
+                    *messages,
+                    {
+                        "role": "user",
+                        "content": (
+                            "Protocol Correction Required:\n"
+                            f"Your previous repair response violated the JSON contract: {last_err}.\n"
+                            "Return ONLY valid JSON with kind=\"knowledge_answer\" and valid units referencing "
+                            "allowed Frozen Evidence citations."
+                        ),
+                    },
+                )
             call = ModelRequest(
                 stage="answer_generation",
-                messages=messages,
+                messages=attempt_messages,
                 request_reasoning=(
                     execution.request_reasoning
                     if attempt.request_reasoning is None
@@ -333,10 +382,22 @@ class AnswerGenerator:
             )
             return (await self.model_client.complete(call)).content
 
+        def validate_repair_candidate(content: str | None) -> GeneratedAnswer:
+            try:
+                return self._parse_repair(
+                    content,
+                    snapshot=snapshot,
+                    base_answer=base_answer,
+                    repair_scope=repair_scope,
+                )
+            except ValueError as exc:
+                protocol_errors.append(str(exc))
+                raise
+
         try:
             return await execute_structured_candidate(
                 generate=generate_candidate,
-                validate=lambda content: self._parse(content, snapshot=snapshot),
+                validate=validate_repair_candidate,
             )
         except StructuredCandidateProtocolError as exc:
             raise AnswerGenerationError(
@@ -431,11 +492,12 @@ class AnswerGenerator:
         }
 
     @staticmethod
-    def _parse(
+    def _parse_units(
         content: str | None,
         *,
         snapshot: FrozenEvidenceSnapshot,
-    ) -> GeneratedAnswer:
+        allow_empty_units: bool = False,
+    ) -> list[AnswerUnit]:
         payload = extract_json_object(content)
         forbidden_fields = {"map_action", "tool_call", "tool_calls", "action", "actions"}
         if any(f in payload for f in forbidden_fields):
@@ -464,7 +526,7 @@ class AnswerGenerator:
         allowed = {item.citation_id for item in snapshot.items}
         raw_units = payload.get("units")
         units: list[AnswerUnit] = []
-        if not isinstance(raw_units, list) or not raw_units:
+        if not isinstance(raw_units, list) or (not raw_units and not allow_empty_units):
             raise ValueError("answer units are required")
         seen_ids: set[str] = set()
         for raw_unit in raw_units:
@@ -492,6 +554,16 @@ class AnswerGenerator:
                     citations=tuple(citations),
                 )
             )
+        return units
+
+    @classmethod
+    def _parse(
+        cls,
+        content: str | None,
+        *,
+        snapshot: FrozenEvidenceSnapshot,
+    ) -> GeneratedAnswer:
+        units = cls._parse_units(content, snapshot=snapshot, allow_empty_units=False)
         answer = "\n\n".join(unit.text for unit in units)
         citations = tuple(
             dict.fromkeys(citation for unit in units for citation in unit.citations)
@@ -501,4 +573,59 @@ class AnswerGenerator:
             answer=answer,
             citations=citations,
             units=tuple(units),
+        )
+
+    @classmethod
+    def _parse_repair(
+        cls,
+        content: str | None,
+        *,
+        snapshot: FrozenEvidenceSnapshot,
+        base_answer: GeneratedAnswer,
+        repair_scope: Mapping[str, Any],
+    ) -> GeneratedAnswer:
+        immutable_ids = {
+            str(uid)
+            for uid in (repair_scope.get("immutable_units") or ())
+            if isinstance(uid, str) and uid.strip()
+        }
+        parsed_units = cls._parse_units(
+            content,
+            snapshot=snapshot,
+            allow_empty_units=bool(immutable_ids),
+        )
+        returned_ids = {unit.unit_id for unit in parsed_units}
+
+        # Dual-mode repair assembly:
+        # - Incremental patch mode: model returned only editable units (omitting all immutable units) ->
+        #   deterministically re-insert all immutable units byte-for-byte in base_answer.units order.
+        # - Full mode: model included immutable units (or no immutable units exist) -> preserve verbatim
+        #   so validate_answer_repair_draft still enforces immutability and ordering invariants.
+        if immutable_ids and returned_ids.isdisjoint(immutable_ids):
+            base_by_id = {unit.unit_id: unit for unit in base_answer.units}
+            returned_by_id = {unit.unit_id: unit for unit in parsed_units}
+            final_units: list[AnswerUnit] = []
+            for base_unit in base_answer.units:
+                if base_unit.unit_id in immutable_ids:
+                    final_units.append(base_unit)
+                elif base_unit.unit_id in returned_by_id:
+                    final_units.append(returned_by_id[base_unit.unit_id])
+            for unit in parsed_units:
+                if unit.unit_id not in base_by_id:
+                    final_units.append(unit)
+        else:
+            final_units = parsed_units
+
+        if not final_units:
+            raise ValueError("answer units are required")
+
+        answer = "\n\n".join(unit.text for unit in final_units)
+        citations = tuple(
+            dict.fromkeys(citation for unit in final_units for citation in unit.citations)
+        )
+        return GeneratedAnswer(
+            kind="knowledge_answer",
+            answer=answer,
+            citations=citations,
+            units=tuple(final_units),
         )

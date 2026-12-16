@@ -69,8 +69,9 @@ class GroundingReviewer:
                     "Rules:\n"
                     "- verdict must be one of \"SUPPORTED\", \"UNSUPPORTED\", or \"OVERSTATED\".\n"
                     "- findings must contain one entry for every unit_id in Answer Units, with unit_id, status (\"SUPPORTED\" | \"UNSUPPORTED\" | \"OVERSTATED\"), and citations.\n"
-                    "- When status is \"SUPPORTED\", citations must exactly match that unit's citations in Answer Units.\n"
+                    "- CRITICAL FOR SUPPORTED UNITS: When status is \"SUPPORTED\", you MUST echo ALL citation IDs from that unit's `citations` list in Answer Units verbatim—never omit secondary citations, because any missing or mismatched citation ID automatically downgrades the unit to UNSUPPORTED / needs_repair.\n"
                     "- Both KB_FACT (norm/standard clauses) and SPATIAL_FACT (PostGIS spatial computation facts) can support business/spatial claims; EXECUTION_RECEIPT alone cannot solely support a business knowledge claim.\n"
+                    "- A compliance refusal or non-execution statement grounded in KB_FACT prohibition rules or guardrail rejection records (e.g., refusing to buffer an ecological redline polygon because the regulation forbids buffering, and using spatial_overlay instead) IS SUPPORTED when citing that KB_FACT or SPATIAL_FACT without fabricating unsupported numbers.\n"
                     "- Do not plan retrieval and do not add external knowledge.\n\n"
                     f"Output JSON Schema:\n{json.dumps(response_schema, ensure_ascii=False, sort_keys=True)}"
                 ),

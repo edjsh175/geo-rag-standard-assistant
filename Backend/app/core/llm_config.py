@@ -40,6 +40,9 @@ class LLMConfig:
     def __init__(self):
         self.openai_client: Optional[AsyncOpenAI] = None
         self._provider_clients: Dict[str, AsyncOpenAI] = {}
+        self._ollama_embed_client: Optional[httpx.AsyncClient] = None
+        self._ollama_embed_client_base_url: Optional[str] = None
+        self._ollama_embed_client_loop: Optional[asyncio.AbstractEventLoop] = None
         self.embedding_provider: EmbeddingProvider = EmbeddingProvider.OPENAI
         self._initialize()
 
@@ -162,6 +165,46 @@ class LLMConfig:
         # 这里需要根据实际 API 实现
         raise NotImplementedError("智谱AI Embedding 功能待实现")
 
+    async def _get_ollama_embed_client(self, base_url: str) -> httpx.AsyncClient:
+        """Lazily obtain and reuse a pooled httpx.AsyncClient bound to the current event loop."""
+        current_loop = asyncio.get_running_loop()
+        client = getattr(self, "_ollama_embed_client", None)
+        client_base_url = getattr(self, "_ollama_embed_client_base_url", None)
+        client_loop = getattr(self, "_ollama_embed_client_loop", None)
+
+        if (
+            client is not None
+            and not getattr(client, "is_closed", False)
+            and client_base_url == base_url
+            and client_loop is current_loop
+            and not client_loop.is_closed()
+        ):
+            return client
+
+        self._ollama_embed_client = None
+        self._ollama_embed_client_base_url = None
+        self._ollama_embed_client_loop = None
+
+        if (
+            client is not None
+            and not getattr(client, "is_closed", False)
+            and client_loop is current_loop
+        ):
+            aclose_fn = getattr(client, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()
+
+        new_client = httpx.AsyncClient(
+            base_url=base_url,
+            timeout=httpx.Timeout(60.0, connect=10.0),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            trust_env=False,
+        )
+        self._ollama_embed_client = new_client
+        self._ollama_embed_client_base_url = base_url
+        self._ollama_embed_client_loop = current_loop
+        return new_client
+
     async def _get_ollama_embeddings(self, texts: list[str]) -> list[list[float]]:
         """使用本地 Ollama 获取批量文本向量。"""
         if not texts:
@@ -176,14 +219,10 @@ class LLMConfig:
             "dimensions": settings.OLLAMA_EMBEDDING_DIMENSIONS,
         }
         try:
-            async with httpx.AsyncClient(
-                base_url=base_url,
-                timeout=httpx.Timeout(60.0, connect=10.0),
-                trust_env=False,
-            ) as client:
-                response = await client.post("/api/embed", json=payload)
-                response.raise_for_status()
-                body = response.json()
+            client = await self._get_ollama_embed_client(base_url)
+            response = await client.post("/api/embed", json=payload)
+            response.raise_for_status()
+            body = response.json()
         except httpx.HTTPError as exc:
             logger.error("Ollama Embedding 请求失败: %s", exc, exc_info=True)
             raise RuntimeError(
@@ -257,6 +296,21 @@ class LLMConfig:
             close_fn = getattr(client, "close", None)
             if callable(close_fn):
                 await close_fn()
+
+        ollama_client = getattr(self, "_ollama_embed_client", None)
+        ollama_loop = getattr(self, "_ollama_embed_client_loop", None)
+        self._ollama_embed_client = None
+        self._ollama_embed_client_base_url = None
+        self._ollama_embed_client_loop = None
+        if ollama_client is not None and not getattr(ollama_client, "is_closed", False):
+            try:
+                current_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                current_loop = None
+            if ollama_loop is None or ollama_loop is current_loop:
+                aclose_fn = getattr(ollama_client, "aclose", None)
+                if callable(aclose_fn):
+                    await aclose_fn()
 
     async def chat_completion_raw(
         self,
@@ -456,7 +510,7 @@ class LLMConfig:
         proxy = (settings.DEEPSEEK_PROXY or "").strip() or None
         http_client = LLMConfig._build_http_client(
             proxy=proxy,
-            timeout=httpx.Timeout(60.0, connect=10.0),
+            timeout=httpx.Timeout(120.0, connect=10.0),
         )
         return AsyncOpenAI(
             api_key=settings.DEEPSEEK_API_KEY,

@@ -18,7 +18,7 @@ def test_deepseek_client_uses_httpx_028_proxy_argument(monkeypatch, proxy: str |
         assert isinstance(http_client, httpx.AsyncClient)
         assert http_client._trust_env is False
         assert http_client.timeout.connect == 10.0
-        assert http_client.timeout.read == 60.0
+        assert http_client.timeout.read == 120.0
         if proxy:
             assert len(http_client._mounts) == 1
             transport = next(iter(http_client._mounts.values()))

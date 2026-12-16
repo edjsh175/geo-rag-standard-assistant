@@ -246,6 +246,7 @@ class ReviewerPipeline:
                         "principal_id": principal_id,
                         "session_id": session_id,
                         "turn_id": turn_id,
+                        "trace_id": trace_id,
                     },
                 }
                 answer_v2 = await self.answer_generator.generate_repair(
