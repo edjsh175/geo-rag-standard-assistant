@@ -1,0 +1,46 @@
+{
+  "type": "FeatureCollection",
+  "name": "site_river_compliant",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "site_id": "SL-DEMO-RIVER-COMPLIANT-01",
+        "name": "双流区拟建项目地块E（牧山干渠河道退距合规样地）",
+        "adcode": "510116",
+        "source_dataset": "SYNTHETIC_DEMO",
+        "reference_feature_code": "OSM-RV-1035571288",
+        "reference_feature": "牧山干渠",
+        "expected_rule": "成都市河道管理条例实施办法第十二条、第十三条（区市县管理河道护堤地10m+安全保护区20m=30m）",
+        "expected_status": "COMPLIANT"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              103.953945,
+              30.555507
+            ],
+            [
+              103.953275,
+              30.554817
+            ],
+            [
+              103.953909,
+              30.554356
+            ],
+            [
+              103.954579,
+              30.555046
+            ],
+            [
+              103.953945,
+              30.555507
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

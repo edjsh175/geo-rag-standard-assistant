@@ -1,0 +1,46 @@
+{
+  "type": "FeatureCollection",
+  "name": "site_hsr_conflict",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "site_id": "SL-DEMO-HSR-CONFLICT-01",
+        "name": "双流区拟建项目地块F（高速铁路安全保护区压占冲突样地）",
+        "adcode": "510116",
+        "source_dataset": "SYNTHETIC_DEMO",
+        "reference_feature_code": "DEMO-HSR-SL-01",
+        "reference_feature": "双流区仿真高速铁路郊区段01",
+        "expected_rule": "铁路安全管理条例第二十七条（城市郊区居民居住区高速铁路安全保护区=12m，村镇=15m）",
+        "expected_status": "CONFLICT"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              103.923122,
+              30.517187
+            ],
+            [
+              103.923619,
+              30.516656
+            ],
+            [
+              103.924429,
+              30.517223
+            ],
+            [
+              103.923932,
+              30.517754
+            ],
+            [
+              103.923122,
+              30.517187
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

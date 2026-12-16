@@ -1,0 +1,46 @@
+{
+  "type": "FeatureCollection",
+  "name": "site_zhejiang_river_conflict",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "site_id": "ZJ-DEMO-RIVER-CONFLICT-01",
+        "name": "浙江省跨省对比拟建项目地块H（四五级堤防护堤地压占冲突样地）",
+        "adcode": "330000",
+        "source_dataset": "SYNTHETIC_DEMO",
+        "reference_feature_code": "DEMO-RV-ZJ-01",
+        "reference_feature": "浙江省杭嘉湖仿真四五级堤防河道01",
+        "expected_rule": "浙江省水利工程安全管理条例第二十七条（DB33-WATER-2020，四、五级堤防护堤地5~10m，保护范围3~10m）",
+        "expected_status": "CONFLICT"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              120.214591,
+              30.21272
+            ],
+            [
+              120.215074,
+              30.212113
+            ],
+            [
+              120.215929,
+              30.212626
+            ],
+            [
+              120.215446,
+              30.213233
+            ],
+            [
+              120.214591,
+              30.21272
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

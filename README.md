@@ -50,7 +50,7 @@ GeoRAG Standard Assistant 最初是一个面向规划标准、测绘规范和地
 
 | 能力 | 成熟度状态 | 规范与实现说明 |
 | --- | --- | --- |
-| Agent Runtime | `CODE_CLOSED / DETERMINISTIC_TESTED` | Session / Turn / Trace、原生异步规划循环（`loop.py:run_agent_loop` + `runtime.py`，`max_steps=24`）、只读服务端工具并发批处理（`execute_tools_parallel` + `batch_id`）、KV 前缀缓存增量 `messages[]`（`prefix_state` + `[Turn State Update]`）、内联大几何剥离与协同取消已闭环 |
+| Agent Runtime | `CODE_CLOSED / DETERMINISTIC_TESTED` | Session / Turn / Trace、原生异步规划循环（`loop.py:run_agent_loop` + `runtime.py`，`max_steps=32` / `240s`）、只读工具并发批处理及“N 只读 + 1 浏览器”混合同轮调度、KV 前缀缓存跨浏览器续传持久化（`__controller_prefix_state__` + `sort_keys=True` + 增量 `[Turn State Update]`）、单阶段 `90s`（DeepSeek `httpx 120s`）超时保护、内联大几何与 `EvidenceLedger` 去噪及增量 Patch `answer_repair` 已闭环 |
 | Tool Schemas | `CODE_CLOSED / DETERMINISTIC_TESTED` | `tool_schemas.py` 原生 OpenAI Tool Schema 投影，**零 `langchain_core` 依赖**（`graph/` 与 `langchain_tooling.py` 仅作历史测试兼容保留） |
 | RAG / Evidence | `CODE_CLOSED / DETERMINISTIC_TESTED` | Hybrid Retrieval（`PostgresRetrievalAdapter` `RAG_MAX_CHUNKS_PER_DOC=2` 显式标准号放宽、`threshold=0.35`，协同检索 `policy_chunks` 与作用域受限 `document_chunks`）、`EvidenceLedger`（含参数接地守卫拦截拒绝持久化）、Working / Frozen Evidence 与 CitationPer-Unit 绑定 |
 | Structured Output | `CODE_CLOSED / DETERMINISTIC_TESTED` | Controller 原生 `tool_calls` 协议、Parser 校验、单次协议修复、fail-close |
@@ -60,13 +60,13 @@ GeoRAG Standard Assistant 最初是一个面向规划标准、测绘规范和地
 | 四层稳定 GIS 引用 | `CODE_CLOSED / DETERMINISTIC_TESTED` | `file_ref` / `layer_ref` / `feature_ref` / `geometry_ref` 租户会话稳定映射与校验（`GeometryRefStore` 经 `PendingBrowserExecution.geometry_state` 跨浏览器暂停/恢复持久化） |
 | MapContext | `CODE_CLOSED / DETERMINISTIC_TESTED` | 视口、完整递归图层树、用户图层状态、可用工具能力事实收集与 Admission 守卫 |
 | GIS 操作工具 | `CODE_CLOSED / DETERMINISTIC_TESTED` | 导入、渲染（`render_geojson_layer(layers=[...])` 单次最多 10 层批量渲染）、显隐、样式、定位、要素读取与 6 位区县 `adcode` `select_region` 已接入主路径 |
-| PostGIS Agent Tools | `CODE_CLOSED / DETERMINISTIC_TESTED` | 空间关系拓扑（Intersects/Within 等）、空间叠加（Overlay，`ST_NPoints > 500` 时 `0.00001°` 简化及 `256 KB` 上限）与测地缓冲区（Buffer）；面状禁建区（如 `ecological_redline`）直连 `spatial_overlay` |
-| GeoSQL 空间查询 | `CODE_CLOSED / DETERMINISTIC_TESTED` | Catalog 白名单（含 `spatial_regions` 与 `spatial_control_features`）、**Pydantic 结构化 `GeoQueryPlan` Schema 校验**与参数化 SQL 编译、只读事务与超时保护；多类别集合不混铸集合 `geometry_ref` |
-| Standard Applicability | `CODE_CLOSED / LIVE_DB_VERIFIED` | 省–市–区三级 `ST_Covers` 检索前置空间过滤，54 条多省查询实测 Hit@1 `96.3%`、Hit@5 `100.0%`、MRR `0.9815`、Precision@5 `47.78%`、NDCG@5 `0.9708`、跨区误召回 `0.0%`（`281` 条审计记录中 `49` 项 `unresolved` Fail-Closed） |
-| Compliance Guard & 2D Workbench | `CODE_CLOSED / LIVE_LLM_VERIFIED` | `compliance_mode` 强制证据绑定、权威元数据优先的主体-子句防幻觉守卫、`GeometryRefStore` 与 2D 三区合规工作台（OpenLayers 多源底图自动回退 + 右侧 `Chat` + 左侧滑出 `ComplianceResultPanel` + 左下角 `GroupedLayerPanel`） |
+| PostGIS Agent Tools | `CODE_CLOSED / DETERMINISTIC_TESTED` | 空间关系拓扑（Intersects/Within 等）、空间叠加（Overlay，`ST_NPoints > 500` 时 `0.00001°` 简化及 `256 KB` 上限，透传后端 `rigidity_tier` 单一真源）与测地缓冲区（Buffer，支持权威 `half_width_m` 补偿）；面状刚性禁建区（`ecological_redline`/`permanent_farmland`）硬拦截 `POLYGON_PROHIBITION_NO_BUFFER` 并直连 `spatial_overlay` |
+| GeoSQL 空间查询 | `CODE_CLOSED / DETERMINISTIC_TESTED` | Catalog 白名单（含 `spatial_regions` 与 `spatial_control_features` 新增的 `feature_grade`/`half_width_m` 列）、**Pydantic 结构化 `GeoQueryPlan` Schema 校验**（`ToolRuntime` 对 `geometry` 查询 `limit>20` 自动收敛至 `20`）与参数化 SQL 编译、只读事务与超时保护；多类别集合不混铸集合 `geometry_ref` |
+| Standard Applicability | `CODE_CLOSED / LIVE_DB_VERIFIED` | 省–市–区三级 `ST_Covers` 检索前置空间过滤，9 省市区 **64 条**查询实测 Hit@1 `96.88%`、Hit@5 `100.0%`、MRR `0.9844`、Precision@5 `46.56%`、NDCG@5 `0.9754`、跨区误召回 `0.0%`（`283` 条审计记录中 `49` 项 `unresolved` Fail-Closed） |
+| Compliance Guard & 2D Workbench | `CODE_CLOSED / LIVE_LLM_VERIFIED` | `compliance_mode` 强制证据绑定、8/8 确定性防幻觉守卫（含 LaTeX/表格单位继承、顿号分句、河道分级、`POLYGON_PROHIBITION_NO_BUFFER` 与 `HALF_WIDTH_NOT_GROUNDED`）、`GeometryRefStore` 与 2D 三区合规工作台（OpenLayers `tianditu -> osm -> esri` 自动回退、`proj4` CGCS2000 `.prj` 重投影、重叠要素穿透探查、Markdown/GeoJSON 导出与全库 `KnowledgeBaseDrawer`） |
 | Read-only MCP Server | `CODE_CLOSED / DETERMINISTIC_TESTED` | `Backend/app/mcp/compliance_mcp_server.py`（`geoai-compliance-mcp`）暴露 5 个只读合规工具及 `scripts/start_demo_stack.ps1` 一键启动脚本 |
 | 36-task GeoAI Evaluation | `HARNESS_VERIFIED` | 36 条固定任务基线、依赖注入、断言引擎与 Playwright 自动化 Harness 已完全具备 |
-| Thesis Experiments & Tests | `LIVE_VERIFIED` | 54 查询空间适用性消融、四层守卫确定性校验、10 任务真实 DeepSeek 消融（判定 `90.0%`、参数 `87.5%`、**`0.0%` 幻觉率**）、双场景实时 E2E（`74.82s` / `63.9s` `published`）、5 分带 `0.4599%` 最大相对误差；后端 `720 passed`、前端 `16` Vitest（`92` 用例）+ `4` `tsx` + lint（445 文件）+ build 全绿 |
+| Thesis Experiments & Tests | `LIVE_VERIFIED` | 64 查询空间适用性消融（跨区误召回 `0.0%`）、8/8 防幻觉守卫与 9 组跨省/多约束 PostGIS 空间基准、**18 项真实 DeepSeek 端到端消融（判定 `100.0%`、参数 `100.0%`、`0.0%` 幻觉率、GeoSQL 首调 `100.0%`、均耗时 `38.92s`）**、3 场景实时 E2E（`31.00s` / `20.25s` / `41.77s` 全 `published`）、5 分带 `0.4599%` 最大相对误差；后端 **`747 passed`**、前端 **`19` Vitest（`115` 用例）+ `4` `tsx` + lint（452 文件）+ build 全绿** |
 
 ---
 
@@ -316,7 +316,7 @@ Controller continues planning
 | `get_feature_geometry` | 获取指定 `feature_ref` 的精确 EPSG:4326 GeoJSON |
 
 Browser Tool 的副作用执行与 2D/3D 边界按内核分层收敛：
-- **2D OpenLayers（选址合规主工作台）**：完整支持通过 `runId + toolCallId + signature` 做幂等缓存与重放校验，并具备矢量（`tianditu -> carto -> osm`）与卫星（`tianditu -> esri`）多源底图自动回退能力（回退或连续失败时自动隐藏 `tdtCvaLayer` 中文注记）；
+- **2D OpenLayers（选址合规主工作台）**：完整支持通过 `runId + toolCallId + signature` 做幂等缓存与重放校验，具备矢量（`tianditu -> osm -> esri`）与卫星（`tianditu -> esri`）多源底图自动回退（回退或连续失败时自动隐藏 `tdtCvaLayer` 中文注记），并集成 `proj4` CGCS2000 `.prj` 自动重投影、重叠要素穿透探查、Markdown/GeoJSON 导出及全库知识库抽屉；
 - **3D Cesium（冻结预览）**：`CesiumGlobe.tsx` 与 `cesiumRuntime.ts` 对选址合规审查显式冻结，仅保留 `locate_map`、`select_region`、`set_layer_visibility` 基础预览，不包含倾斜摄影或三维合规叠加渲染。
 
 ### PostGIS Agent Tools
@@ -409,7 +409,7 @@ PostGIS Result 会作为 Observation 进入 Evidence Ledger，随后可以被冻
                                ▼
 ┌──────────────────────────────────────────────────────────────┐
 │                        Agent Runtime                         │
-│  Native Loop (loop.py) · Turn · Trace · max_steps=24         │
+│  Native Loop (loop.py) · Turn · Trace · max_steps=32         │
 │  Evidence · Continuation (geometry_state) · Publication      │
 └──────────────┬────────────────────────────────┬──────────────┘
                │                                │
@@ -641,15 +641,16 @@ python scripts/evaluate_geoai_agent_results.py path/to/results.json
 - React
 - TypeScript
 - Vite
-- OpenLayers (主工作台 + 多源底图回退)
+- OpenLayers (主工作台 + `tianditu -> osm -> esri` 多源底图回退 + 重叠要素探查)
+- proj4 (Shapefile `.prj` CGCS2000 3° 带客户端重投影与 `.cpg` 编码解析)
 - Cesium (基础预览冻结)
 - Zustand
 - Vitest
 
 ### Agent / RAG
 
-- Native Async Agent Runtime / Controller Loop (`max_steps=24`)
-- Parallel Read-Only Server Tool Batching & KV Prefix-Cache Incremental Updates
+- Native Async Agent Runtime / Controller Loop (`max_steps=32`, `240s` total / `90s` stage / `120s` httpx timeout)
+- Parallel Read-Only Server Tool Batching, Hybrid Server+Browser Scheduling & Cross-Continuation KV Prefix Cache (`__controller_prefix_state__`)
 - Unified Tool Calling (`tool_schemas.py`) & Protocol Adaptation
 - Browser Continuation (Pause / Resume with `geometry_state`)
 - Evidence Ledger (Working / Frozen Evidence & Guardrail Rejections)

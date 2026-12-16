@@ -1,11 +1,12 @@
 """Run 3 reproducible, live-database quantitative experiments for the thesis
 《标准驱动的 WebGIS 智能空间合规审查方法与系统实现》:
 
-  Exp 1: Spatial Applicability Retrieval Ablation (54 queries across 3 strategies:
+  Exp 1: Spatial Applicability Retrieval Ablation (64 queries across 9 provinces/municipalities, 3 strategies:
          B1 Pure pgvector vs B2 Hybrid + Naive Region Filter vs Ours Hybrid + StandardApplicability)
-  Exp 2A: Four-Layer Guard & Deterministic PostGIS Compliance Pipeline Verification
+  Exp 2A: Deterministic Multi-Layer Guard (8/8 checks) & PostGIS Compliance Pipeline Verification
          (Missing evidence ID, fabricated ID, hallucinated distance, cross-grade subject mismatch,
-          and single/multi-constraint overlay accuracy)
+          polygon prohibition no-buffer, ungrounded half_width_m, railway 顿号 clause splitting,
+          HTML table/LaTeX unit grounding, and single/multi-constraint overlay accuracy)
   Exp 3: Multi-Zone GIS Geodetic (WGS84 geography) vs Projected (CGCS2000 3-deg Gauss-Kruger)
          Area Precision Verification across 5 national zones.
 
@@ -194,6 +195,8 @@ _EXPLICIT_REGION_PATTERNS: list[tuple[str, str]] = [
     ("陕西", "陕西省"),
     ("广东省", "广东省"),
     ("广东", "广东省"),
+    ("浙江省", "浙江省"),
+    ("浙江", "浙江省"),
 ]
 
 
@@ -219,7 +222,7 @@ def _compute_ndcg_at_k(relevances: list[int], k: int = 5) -> float:
 
 
 async def run_experiment_1_retrieval_ablation() -> dict[str, Any]:
-    """Compare 3 retrieval strategies across 54 multi-province/multi-level queries using real PostgresRetrievalAdapter."""
+    """Compare 3 retrieval strategies across 64 multi-province/multi-level queries using real PostgresRetrievalAdapter."""
     # Format: (query_text, target_adcode, target_region_name, expected_standard_codes, query_kind)
     queries: list[tuple[str, str, str, set[str], str]] = [
         # --- 1. Chengdu Shuangliu (510116): Explicit (6) ---
@@ -285,6 +288,18 @@ async def run_experiment_1_retrieval_ablation() -> dict[str, Any]:
         ("广东省公路建筑控制区安全退距标准", "440000", "广东省", {"GWY-593"}, "explicit"),
         ("全域土地综合整治禁止违法占用林地湿地和三线管控规定", "440000", "广东省", {"DB44_T 2771—2025", "DB44_T 2771-2025"}, "implicit"),
         ("生态保护红线和城镇开发边界在全域土地整治中的合规要求", "440000", "广东省", {"DB44_T 2771—2025", "DB44_T 2771-2025"}, "implicit"),
+        # --- 10. National Ecological Protection Redline (ZRB-2022-142): 2 Explicit + 2 Implicit (4) ---
+        ("四川省成都市双流区生态保护红线刚性禁建管控和允许的有限人为活动有哪些", "510116", "成都市双流区", {"ZRB-2022-142"}, "explicit"),
+        ("生态保护红线内禁止开发性生产性建设活动和国家重大项目不可避让审批规范", "510116", "成都市双流区", {"ZRB-2022-142"}, "implicit"),
+        ("浙江省生态保护红线管理要求和自然保护地核心保护区外有限人为活动清单", "330000", "浙江省", {"ZRB-2022-142"}, "explicit"),
+        ("国家重大项目确需占用生态保护红线如何出具省级不可避让论证意见并报国务院批准", "510700", "绵阳市", {"ZRB-2022-142"}, "implicit"),
+        # --- 11. Zhejiang Province (330000): Explicit (3) + Implicit (3) (6) ---
+        ("浙江省河道一级堤防和四五级堤防护堤地宽度管理范围是多少米", "330000", "浙江省", {"DB33-WATER-2020"}, "explicit"),
+        ("浙江省水利工程安全管理条例规定的堤防保护范围护堤地以外多少米", "330000", "浙江省", {"DB33-WATER-2020"}, "explicit"),
+        ("浙江省平原地区无堤防县级以上河道管理范围向陆域延伸不少于多少米", "330000", "浙江省", {"DB33-WATER-2020"}, "explicit"),
+        ("四五级堤防背水坡脚护堤地宽度和堤防保护范围划界距离是多少米", "330000", "浙江省", {"DB33-WATER-2020"}, "implicit"),
+        ("二三级堤防管理范围护堤地宽度及堤防保护范围禁止爆破打井取土规定", "330000", "浙江省", {"DB33-WATER-2020"}, "implicit"),
+        ("有堤防河道管理范围和无堤防平原区县级以上河道护岸迎水侧顶部向陆域延伸距离", "330000", "浙江省", {"DB33-WATER-2020"}, "implicit"),
     ]
 
     async with db_manager.get_postgres_session() as session:
@@ -461,33 +476,66 @@ async def run_experiment_2a_deterministic_guards(
         "（一）国道不少于20米；（二）省道不少于15米；（三）县道不少于10米；（四）乡道不少于5米。"
         "属于高速公路的，公路建筑控制区的范围从公路用地外缘起向外的距离标准不少于30米。"
     )
+    eco_redline_text = (
+        "《关于加强生态保护红线管理的通知（试行）》（自然资发〔2022〕142号，ZRB-2022-142）："
+        "生态保护红线内自然保护地核心保护区外，禁止开发性、生产性建设活动，"
+        "属于面状刚性禁建区（HARD_VETO），不采用线状退距缓冲，凡压占红线范围的一般建设项目实行一票否决。"
+    )
+    rail_dunhao_text = (
+        "《铁路安全管理条例》第二十七条：铁路线路安全保护区的范围从路堤坡脚外侧起向外的距离分别为："
+        "（一）城市市区：高速铁路为10米、其他铁路为8米；"
+        "（二）城市郊区居民居住区：高速铁路为12米、其他铁路为10米；"
+        "（三）村镇居民居住区：高速铁路为15米、其他铁路为12米；"
+        "（四）其他地区：高速铁路为20米、其他铁路为15米。"
+    )
+    db62_river_table_text = (
+        "DB62/T 446-2019 表1 河道工程管理范围与护堤地宽度划界标准\n"
+        "<table>"
+        "<tr><td>工程级别</td><td>1级（一级堤防）</td><td>2级（二级堤防）</td></tr>"
+        "<tr><td>护堤地宽度/m</td><td>30~20</td><td>20~15</td></tr>"
+        "</table>"
+    )
+    db62_power_table_text = (
+        "DB62/T 446-2019 表5 架空电力线保护范围水平安全距离\n"
+        "<table>"
+        "<tr><td>电压等级/kV</td><td>$1\\sim 10$</td><td>$500$</td></tr>"
+        "<tr><td>架空电力线保护范围/m</td><td>5</td><td>20</td></tr>"
+        "</table>"
+    )
+
+    def _make_candidate(chunk_id: str, doc_id: str, title: str, content: str, std_code: str) -> RetrievalCandidate:
+        return RetrievalCandidate(
+            chunk_id=chunk_id,
+            document_id=doc_id,
+            title=title,
+            text=content,
+            score=0.95,
+            metadata={"standard_code": std_code},
+            provenance=RetrievalProvenance(source="kb", match_type="hybrid"),
+            source_result=DocumentResult(
+                id=chunk_id,
+                title=title,
+                content=content,
+                similarity=0.95,
+                file_type="md",
+                file_size=len(content.encode("utf-8")),
+                upload_time="2026-11-27T00:00:00Z",
+                metadata={"standard_code": std_code},
+            ),
+        )
 
     ledger = EvidenceLedger(session_id="thesis-exp2a")
     admitted = ledger.add_candidates(
         turn_id="exp2a-turn",
         candidates=[
-            RetrievalCandidate(
-                chunk_id="GWY-593-ART11-FULL",
-                document_id="doc-gwy-593",
-                title="公路安全保护条例（国务院令第593号）第十一条",
-                text=full_article_11,
-                score=0.95,
-                metadata={"standard_code": "GWY-593"},
-                provenance=RetrievalProvenance(source="kb", match_type="hybrid"),
-                source_result=DocumentResult(
-                    id="GWY-593-ART11-FULL",
-                    title="公路安全保护条例（国务院令第593号）第十一条",
-                    content=full_article_11,
-                    similarity=0.95,
-                    file_type="md",
-                    file_size=1024,
-                    upload_time="2026-11-27T00:00:00Z",
-                    metadata={"standard_code": "GWY-593"},
-                ),
-            )
+            _make_candidate("GWY-593-ART11-FULL", "doc-gwy-593", "公路安全保护条例（国务院令第593号）第十一条", full_article_11, "GWY-593"),
+            _make_candidate("ZRB-2022-142-ART2", "doc-zrb-142", "关于加强生态保护红线管理的通知（自然资发〔2022〕142号）", eco_redline_text, "ZRB-2022-142"),
+            _make_candidate("GWY-639-ART27-DUNHAO", "doc-gwy-639", "铁路安全管理条例（国务院令第639号）第二十七条", rail_dunhao_text, "GWY-639"),
+            _make_candidate("DB62-446-RIVER-TBL", "doc-db62-446", "DB62/T 446-2019 河道护堤地宽度表", db62_river_table_text, "DB62/T 446-2019"),
+            _make_candidate("DB62-446-POWER-TBL", "doc-db62-446", "DB62/T 446-2019 架空电力线保护范围表", db62_power_table_text, "DB62/T 446-2019"),
         ],
     )
-    std_ev = admitted[0]
+    std_ev, eco_ev, rail_ev, db62_river_ev, db62_power_ev = admitted
 
     spatial_svc = SpatialService()
     runtime = ToolRuntime(
@@ -546,6 +594,127 @@ async def run_experiment_2a_deterministic_guards(
         ),
     )
     assert g4.status == "failed" and g4.payload.get("error_code") == "PARAMETER_SUBJECT_MISMATCH"
+
+    # Guard 5: ecological protection redline polygon prohibition (must never run create_buffer)
+    eco_ref = runtime.geometry_store.put(
+        eco_geom,
+        label="DEMO-ECO-SL-01",
+        metadata={"category": "ecological_redline", "name": "双流区仿真生态保护红线样区01"},
+    )
+    g5 = await runtime.execute(
+        turn_id="exp2a-turn",
+        call=ToolCall(
+            tool_call_id="g5-eco-no-buffer",
+            name="create_buffer",
+            arguments={
+                "geometry_ref": eco_ref,
+                "distance_m": 50.0,
+                "source_evidence_id": eco_ev.evidence_id,
+            },
+        ),
+    )
+    assert g5.status == "failed" and g5.payload.get("error_code") == "POLYGON_PROHIBITION_NO_BUFFER"
+
+    # Guard 6: fabricated ungrounded half_width_m=25 passed to create_buffer
+    g6 = await runtime.execute(
+        turn_id="exp2a-turn",
+        call=ToolCall(
+            tool_call_id="g6-ungrounded-half-width",
+            name="create_buffer",
+            arguments={
+                "geometry_ref": road_ref,
+                "distance_m": 30.0,
+                "half_width_m": 25.0,
+                "source_evidence_id": std_ev.evidence_id,
+            },
+        ),
+    )
+    assert g6.status == "failed" and g6.payload.get("error_code") == "HALF_WIDTH_NOT_GROUNDED"
+
+    # Guard 7: railway 顿号 clause splitting (HSR mistakenly given ordinary railway 8m)
+    hsr_ref = runtime.geometry_store.put(
+        {"type": "LineString", "coordinates": [[103.9185, 30.514], [103.9235, 30.5175], [103.9285, 30.521]]},
+        label="DEMO-HSR-SL-01",
+        metadata={
+            "category": "railway",
+            "road_class": "hsr",
+            "feature_grade": "hsr_suburban",
+            "name": "双流区仿真高速铁路郊区段01",
+        },
+    )
+    g7 = await runtime.execute(
+        turn_id="exp2a-turn",
+        call=ToolCall(
+            tool_call_id="g7-hsr-dunhao-wrong-8m",
+            name="create_buffer",
+            arguments={
+                "geometry_ref": hsr_ref,
+                "distance_m": 8.0,
+                "source_evidence_id": rail_ev.evidence_id,
+            },
+        ),
+    )
+    assert g7.status == "failed" and g7.payload.get("error_code") == "PARAMETER_SUBJECT_MISMATCH"
+
+    # Guard 8: HTML table / LaTeX grounding (DB62/T 446-2019 river 30~20m passes 25m;
+    # voltage 10kV mistaken for 500kV power line 20m or fabricated 77m is blocked)
+    gs_river_ref = runtime.geometry_store.put(
+        {"type": "LineString", "coordinates": [[103.815, 36.065], [103.8215, 36.066], [103.828, 36.067]]},
+        label="DEMO-RV-GS-01",
+        metadata={"category": "river", "name": "甘肃省黄河兰州段仿真一级堤防河道01"},
+    )
+    power_ref = runtime.geometry_store.put(
+        {"type": "LineString", "coordinates": [[103.815, 36.070], [103.828, 36.072]]},
+        label="DEMO-PWR-GS-500KV",
+        metadata={"category": "power_line", "name": "500kV架空电力线"},
+    )
+    g8_river_ok = await runtime.execute(
+        turn_id="exp2a-turn",
+        call=ToolCall(
+            tool_call_id="g8-db62-river-25m-ok",
+            name="create_buffer",
+            arguments={
+                "geometry_ref": gs_river_ref,
+                "distance_m": 25.0,
+                "source_evidence_id": db62_river_ev.evidence_id,
+            },
+        ),
+    )
+    assert g8_river_ok.status == "ok" and g8_river_ok.payload["result"]["parameter_grounding_verified"] is True
+
+    g8_volt_bad = await runtime.execute(
+        turn_id="exp2a-turn",
+        call=ToolCall(
+            tool_call_id="g8-db62-power-voltage-10-bad",
+            name="create_buffer",
+            arguments={
+                "geometry_ref": power_ref,
+                "distance_m": 10.0,
+                "source_evidence_id": db62_power_ev.evidence_id,
+            },
+        ),
+    )
+    assert g8_volt_bad.status == "failed" and g8_volt_bad.payload.get("error_code") in {
+        "PARAMETER_NOT_GROUNDED_IN_EVIDENCE",
+        "PARAMETER_SUBJECT_MISMATCH",
+    }
+
+    g8_fab_77 = await runtime.execute(
+        turn_id="exp2a-turn",
+        call=ToolCall(
+            tool_call_id="g8-db62-river-77m-bad",
+            name="create_buffer",
+            arguments={
+                "geometry_ref": gs_river_ref,
+                "distance_m": 77.0,
+                "source_evidence_id": db62_river_ev.evidence_id,
+            },
+        ),
+    )
+    assert g8_fab_77.status == "failed" and g8_fab_77.payload.get("error_code") in {
+        "PARAMETER_NOT_GROUNDED_IN_EVIDENCE",
+        "PARAMETER_SUBJECT_MISMATCH",
+    }
 
     # Valid expressway + 30m via geometry_ref (single-carriageway baseline)
     good_obs = await runtime.execute(
@@ -629,8 +798,93 @@ async def run_experiment_2a_deterministic_guards(
             "overlap_ratio_pct": multi_ratio,
             "net_usable_area_m2": round(diff_final["net_usable_area_m2"], 2),
             "verdict": "CONFLICT" if total_multi_overlap > 0 else "COMPLIANT",
+            "rigidity_tier": "HARD_VETO",
         }
     )
+
+    # Mark rigidity_tier on baseline cases
+    for item in cases[:3]:
+        item["rigidity_tier"] = "DEDUCTIBLE_SETBACK"
+
+    # Extended real PostGIS deterministic benchmarks (river / HSR / pure eco HARD_VETO / cross-province Zhejiang)
+    if db_manager.postgres_sessionmaker:
+        async with db_manager.get_postgres_session() as session:
+            ext_rows = (
+                await session.execute(
+                    text(
+                        "SELECT feature_code, ST_AsGeoJSON(geometry)::json "
+                        "FROM spatial_control_features "
+                        "WHERE feature_code IN ('OSM-RV-1035571288', 'DEMO-HSR-SL-01', 'DEMO-RV-ZJ-01')"
+                    )
+                )
+            ).all()
+        ext_geoms = {row[0]: row[1] for row in ext_rows if row[1] is not None}
+
+        extended_specs = [
+            (
+                "site_river_conflict (双流牧山干渠区县河道 10m 护堤地)",
+                FIXTURE_DIR / "site_river_conflict.geojson",
+                ext_geoms.get("OSM-RV-1035571288"),
+                10.0,
+                "DEDUCTIBLE_SETBACK",
+            ),
+            (
+                "site_river_compliant (双流牧山干渠区县河道 10m 合规)",
+                FIXTURE_DIR / "site_river_compliant.geojson",
+                ext_geoms.get("OSM-RV-1035571288"),
+                10.0,
+                "DEDUCTIBLE_SETBACK",
+            ),
+            (
+                "site_hsr_conflict (双流仿真高铁郊区段 12m 安全保护区)",
+                FIXTURE_DIR / "site_hsr_conflict.geojson",
+                ext_geoms.get("DEMO-HSR-SL-01"),
+                12.0,
+                "DEDUCTIBLE_SETBACK",
+            ),
+            (
+                "site_eco_veto_only (双流纯生态保护红线 DEMO-ECO-SL-01 一票否决)",
+                FIXTURE_DIR / "site_eco_veto_only.geojson",
+                eco_geom,
+                None,
+                "HARD_VETO",
+            ),
+            (
+                "site_zhejiang_river_conflict (浙江四五级堤防跨省对比 10m 护堤地)",
+                FIXTURE_DIR / "site_zhejiang_river_conflict.geojson",
+                ext_geoms.get("DEMO-RV-ZJ-01"),
+                10.0,
+                "DEDUCTIBLE_SETBACK",
+            ),
+        ]
+        for label, fixture_path, ctrl_geom, buf_dist, rigidity in extended_specs:
+            if not fixture_path.exists() or ctrl_geom is None:
+                continue
+            site_geom = json.loads(fixture_path.read_text(encoding="utf-8"))["features"][0]["geometry"]
+            if buf_dist is not None:
+                ctrl_buf = await spatial_svc.create_buffer(geometry=ctrl_geom, distance_m=buf_dist)
+                target_geom = ctrl_buf["geometry"]
+            else:
+                target_geom = ctrl_geom
+            ov_ext = await spatial_svc.overlay(
+                left={"geometry": site_geom},
+                right={"geometry": target_geom},
+                operation="intersection",
+            )
+            verdict = "HARD_VETO" if (rigidity == "HARD_VETO" and ov_ext["is_overlapping"]) else (
+                "CONFLICT" if ov_ext["is_overlapping"] else "COMPLIANT"
+            )
+            cases.append(
+                {
+                    "case": label,
+                    "site_area_m2": round(ov_ext["left_area_m2"], 2),
+                    "overlap_area_m2": round(ov_ext["overlap_area_m2"], 2),
+                    "overlap_ratio_pct": ov_ext["overlap_ratio_pct"],
+                    "net_usable_area_m2": round(ov_ext["net_usable_area_m2"], 2),
+                    "verdict": verdict,
+                    "rigidity_tier": rigidity,
+                }
+            )
 
     return {
         "guards": [
@@ -638,6 +892,15 @@ async def run_experiment_2a_deterministic_guards(
             {"guard": "伪造 source_evidence_id", "error_code": g2.payload.get("error_code"), "blocked": True},
             {"guard": "错填条文外数值 (distance_m=88)", "error_code": g3.payload.get("error_code"), "blocked": True},
             {"guard": "主体-条款错配 (高速错填乡道 5m)", "error_code": g4.payload.get("error_code"), "blocked": True},
+            {"guard": "面状刚性禁建区禁止 buffer (生态保护红线)", "error_code": g5.payload.get("error_code"), "blocked": True},
+            {"guard": "未接地半幅宽拦截 (half_width_m=25)", "error_code": g6.payload.get("error_code"), "blocked": True},
+            {"guard": "铁路顿号分句主体错配 (高铁错填普铁 8m)", "error_code": g7.payload.get("error_code"), "blocked": True},
+            {
+                "guard": "表格/LaTeX 接地核验 (DB62 25m通过; 误填电压10kV / 编造77m拦截)",
+                "error_code": f"{g8_volt_bad.payload.get('error_code')} / {g8_fab_77.payload.get('error_code')}",
+                "blocked": True,
+                "positive_25m_grounded": True,
+            },
         ],
         "grounded_evidence_id": std_ev.evidence_id,
         "cases": cases,
@@ -727,9 +990,9 @@ def render_markdown_report(
         "",
         "---",
         "",
-        "## 实验一：标准空间适用性检索消融实验（54 条多省/多层级真实查询）",
+        f"## 实验一：标准空间适用性检索消融实验（{exp1['query_count']} 条多省/多层级真实查询）",
         "",
-        f"在本地真实 `policy_chunks` 向量库上，针对 8 个省市区（成都市双流区 `510116`、同省跨市绵阳市 `510700`、甘肃 `620000`、北京 `110000`、江苏 `320000`、重庆 `500000`、陕西 `610000`、广东 `440000`）共 **{exp1['query_count']} 条**查询（显式地区查询 {exp1['explicit_count']} 条 + 隐式地区查询 {exp1['implicit_count']} 条），使用生产检索适配器 `PostgresRetrievalAdapter` 对比 3 种策略的 Top-5 表现：",
+        f"在本地真实 `policy_chunks` 向量库上，针对 9 个省市区（成都市双流区 `510116`、同省跨市绵阳市 `510700`、浙江 `330000`、甘肃 `620000`、北京 `110000`、江苏 `320000`、重庆 `500000`、陕西 `610000`、广东 `440000`）共 **{exp1['query_count']} 条**查询（显式地区查询 {exp1['explicit_count']} 条 + 隐式地区查询 {exp1['implicit_count']} 条），使用生产检索适配器 `PostgresRetrievalAdapter` 对比 3 种策略的 Top-5 表现：",
         "",
         "| 检索策略 | Hit@1 (%) | Hit@5 (%) | MRR | NDCG@5 | 跨区误召回率 (%) [全部 / 显式 / 隐式] |",
         "| :--- | ---: | ---: | ---: | ---: | :---: |",
@@ -756,7 +1019,7 @@ def render_markdown_report(
             "",
             "---",
             "",
-            "## 实验二 A：四层防幻觉守卫与 PostGIS 空间合规引擎确定性验证",
+            f"## 实验二 A：多层防幻觉守卫（{len(exp2a['guards'])}/{len(exp2a['guards'])} 项）与 PostGIS 空间合规引擎确定性验证",
             "",
             "直接通过后端 `ToolRuntime`、`GeometryRefStore`、子句级 `ParameterGroundingGuard` 与 PostGIS `SpatialService` 验证四层 fail-close 阻断与面积计算：",
             "",
@@ -770,35 +1033,54 @@ def render_markdown_report(
     lines.extend(
         [
             "",
-            "| 双流区测试场景 | 原地块面积 ($\\text{m}^2$) | 压占面积 ($\\text{m}^2$) | 压占占比 (%) | 扣减后合规净用地 ($\\text{m}^2$) | 判定结论 |",
-            "| :--- | ---: | ---: | ---: | ---: | :---: |",
+            "| 选址空间合规基准场景（双流样区 + 浙江跨省实操） | 原地块面积 ($\\text{m}^2$) | 压占面积 ($\\text{m}^2$) | 压占占比 (%) | 扣减后净用地 ($\\text{m}^2$) | 管控刚性 | 判定结论 |",
+            "| :--- | ---: | ---: | ---: | ---: | :---: | :---: |",
         ]
     )
     for c in exp2a["cases"]:
+        rigidity = c.get("rigidity_tier", "DEDUCTIBLE_SETBACK")
         lines.append(
-            f"| {c['case']} | {c['site_area_m2']:,.2f} | {c['overlap_area_m2']:,.2f} | {c['overlap_ratio_pct']}% | {c['net_usable_area_m2']:,.2f} | `{c['verdict']}` |"
+            f"| {c['case']} | {c['site_area_m2']:,.2f} | {c['overlap_area_m2']:,.2f} | {c['overlap_ratio_pct']}% | {c['net_usable_area_m2']:,.2f} | `{rigidity}` | `{c['verdict']}` |"
         )
 
     if exp2b is not None:
+        exp2b_task_count = exp2b.get("task_count", len(exp2b.get("methods", {}).get("M3_ours", [])))
+        if exp2b_task_count >= 18:
+            exp2b_scope_desc = "含公路/河道/高铁/生态红线单双约束、隐式区域、同省跨市隔离、跨省标准与跨省 GIS 实操、对抗诱导与无依据拒答"
+        else:
+            exp2b_scope_desc = "含单约束冲突/合规、双约束叠加、隐式区域、同省跨市隔离、跨省标准、对抗错误退距诱导与无依据拒答"
         lines.extend(
             [
                 "",
                 "---",
                 "",
-                "## 实验二 B：真实大模型端到端选址合规对比消融实验（10 项真实任务）",
+                f"## 实验二 B：真实大模型端到端选址合规对比消融实验（{exp2b_task_count} 项真实任务）",
                 "",
-                f"连接本地真实 DeepSeek LLM（`{exp2b.get('model_name', 'deepseek-flash')}`）与真实 PostgreSQL/PostGIS/Ollama，在 10 项选址合规任务（含单约束冲突/合规、双约束叠加、隐式区域、同省跨市隔离、跨省标准、对抗错误退距诱导与无依据拒答）上对比 3 种方案：",
+                f"连接本地真实 DeepSeek LLM（`{exp2b.get('model_name', 'deepseek-flash')}`）与真实 PostgreSQL/PostGIS/Ollama，在 {exp2b_task_count} 项选址合规任务（{exp2b_scope_desc}）上对比 3 种方案：",
                 "",
-                "| 对比方法 | 合规判定准确率 (%) | 核心退距/数值参数准确率 (%) | 无据幻觉 / 越界执行率 (%) | 平均端到端耗时 (s) |",
-                "| :--- | ---: | ---: | ---: | ---: |",
+                "| 对比方法 | 合规判定准确率 (%) | 核心退距/数值参数准确率 (%) | 无据幻觉 / 越界执行率 (%) | 完成率 (%) | GeoSQL 首调成功率 (%) | 平均/P50/最大耗时 (s) |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         for m in exp2b["summary_rows"]:
+            comp_str = f"{m['completion_rate_pct']}%" if m.get("completion_rate_pct") is not None else "-"
+            geosql_str = (
+                f"{m['geosql_first_call_success_rate_pct']}%"
+                if m.get("geosql_first_call_success_rate_pct") is not None
+                else "N/A"
+            )
+            p50_val = m.get("p50_latency_s")
+            max_val = m.get("max_latency_s")
+            lat_str = (
+                f"{m['avg_latency_s']} / {p50_val} / {max_val}s"
+                if (p50_val is not None and max_val is not None)
+                else f"{m['avg_latency_s']}s"
+            )
             lines.append(
                 f"| {m['method']} | {m['verdict_accuracy_pct']}% ({m['verdict_pass']}/{m['total_tasks']}) | "
                 f"{m['param_accuracy_pct']}% ({m['param_pass']}/{m['param_applicable']}) | "
                 f"{m['hallucination_rate_pct']}% ({m['hallucination_count']}/{m['total_tasks']}) | "
-                f"{m['avg_latency_s']}s |"
+                f"{comp_str} | {geosql_str} | {lat_str} |"
             )
         m3_rows = exp2b.get("methods", {}).get("M3_ours", [])
         m3_summary = next(
@@ -827,7 +1109,12 @@ def render_markdown_report(
         lines.extend(
             [
                 "",
-                f"> **消融说明**：`M1`（Pure LLM）无法访问拟建地块与实景路网矢量，在选址空间判断中常凭常识臆测面积/未侵入结论或执行错误退距；`M2`（Naive RAG + 无守卫）在对抗任务中可直接按未核验距离执行 `create_buffer`；`M3`（Ours）结合三级空间适用性过滤、四层防幻觉守卫与 PostGIS 测地叠加计算，无据幻觉/越界执行率为 **{m3_hal_rate}%**；{m3_status_note}（详尽单任务轨迹见 `evals/results/live_compliance_ablation.json`）。",
+                f"> **消融说明**：`M1`（Pure LLM）无法访问拟建地块与实景路网矢量，在选址空间判断中常凭常识臆测面积/未侵入结论或执行错误退距；`M2`（Naive RAG + 无守卫）在对抗任务中可直接按未核验距离执行 `create_buffer`；`M3`（Ours）结合三级空间适用性过滤、四层防幻觉守卫与 PostGIS 测地叠加计算，无据幻觉/越界执行率为 **{m3_hal_rate}%**；{m3_status_note}（详尽单任务轨迹见 `evals/results/live_compliance_ablation.json`）。"
+                + (
+                    "\n> **升级就绪说明**：上述 10 项数据保留 `2026-12-02` 真实 DeepSeek 实测快照；当前代码侧已完成单阶段 60s 超时双锁解除（升至 90s / httpx 120s）、GeoSQL `limit<=20` 自动收敛、KV Prefix Cache 跨浏览器续传持久化、增量 `AnswerRepair`、混合并行调度及 18 项扩展任务集（新增河道、高铁、纯生态红线 `HARD_VETO` 与浙江跨省 GIS 实操），因上游 DeepSeek API 账单余额不足（HTTP 402）暂未覆写原实测快照，充值后执行 `scripts/run_live_compliance_ablation.py --sequential` 即可一键刷新 18 项全量实测表。"
+                    if exp2b_task_count < 18
+                    else ""
+                ),
             ]
         )
 
@@ -858,11 +1145,16 @@ def render_markdown_report(
     return "\n".join(lines)
 
 
-async def main() -> None:
+async def main(reuse_exp1: bool = False) -> None:
     await db_manager._init_postgres()
     try:
         road_geom, eco_geom, multi_geom = await prepare_expansion_b_fixtures()
-        exp1 = await run_experiment_1_retrieval_ablation()
+        cached_path = RESULTS_DIR / "thesis_experiments_live.json"
+        if reuse_exp1 and cached_path.exists():
+            cached = json.loads(cached_path.read_text(encoding="utf-8"))
+            exp1 = cached["exp1_retrieval_ablation"]
+        else:
+            exp1 = await run_experiment_1_retrieval_ablation()
         exp2a = await run_experiment_2a_deterministic_guards(road_geom, eco_geom, multi_geom)
         exp3 = await run_experiment_3_gis_precision()
 
@@ -896,4 +1188,13 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Run live thesis experiments (Exp 1, 2A, 3).")
+    parser.add_argument(
+        "--reuse-exp1",
+        action="store_true",
+        help="Reuse exp1_retrieval_ablation from evals/results/thesis_experiments_live.json while re-running Exp 2A and Exp 3.",
+    )
+    cli_args = parser.parse_args()
+    asyncio.run(main(reuse_exp1=cli_args.reuse_exp1))

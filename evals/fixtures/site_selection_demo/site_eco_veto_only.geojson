@@ -1,0 +1,46 @@
+{
+  "type": "FeatureCollection",
+  "name": "site_eco_veto_only",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "site_id": "SL-DEMO-ECO-VETO-01",
+        "name": "双流区拟建项目地块G（纯生态保护红线压占刚性禁建否决样地）",
+        "adcode": "510116",
+        "source_dataset": "SYNTHETIC_DEMO",
+        "reference_feature_code": "DEMO-ECO-SL-01",
+        "reference_feature": "双流区仿真生态保护红线样区01",
+        "expected_rule": "关于加强生态保护红线管理的通知（自然资发〔2022〕142号，ZRB-2022-142，面状刚性禁建区HARD_VETO，禁止create_buffer）",
+        "expected_status": "CONFLICT"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              103.9933,
+              30.532302
+            ],
+            [
+              103.992642,
+              30.531604
+            ],
+            [
+              103.992884,
+              30.531433
+            ],
+            [
+              103.993542,
+              30.532131
+            ],
+            [
+              103.9933,
+              30.532302
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

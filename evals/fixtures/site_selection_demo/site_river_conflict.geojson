@@ -1,0 +1,46 @@
+{
+  "type": "FeatureCollection",
+  "name": "site_river_conflict",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "site_id": "SL-DEMO-RIVER-CONFLICT-01",
+        "name": "双流区拟建项目地块D（牧山干渠护堤地压占冲突样地）",
+        "adcode": "510116",
+        "source_dataset": "SYNTHETIC_DEMO",
+        "reference_feature_code": "OSM-RV-1035571288",
+        "reference_feature": "牧山干渠",
+        "expected_rule": "成都市河道管理条例实施办法第十二条（区市县管理河道护堤地宽度=10m）",
+        "expected_status": "CONFLICT"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              103.953328,
+              30.555955
+            ],
+            [
+              103.952658,
+              30.555265
+            ],
+            [
+              103.953311,
+              30.55479
+            ],
+            [
+              103.953981,
+              30.555481
+            ],
+            [
+              103.953328,
+              30.555955
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

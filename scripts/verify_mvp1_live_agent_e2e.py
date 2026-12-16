@@ -10,9 +10,11 @@ while running the REAL:
   - SpatialService (`create_buffer` with `source_evidence_id` + `overlay`)
   - AnswerGenerator + PublicationBoundary (Frozen Evidence)
 
-Runs 2 complete business scenarios sequentially:
+Runs 3 complete business scenarios sequentially:
   1. Scenario A (`site_conflict.geojson`): Shuangliu (`510116`) expressway setback conflict check.
   2. Scenario B (`site_compliant.geojson`): Shuangliu (`510116`) compliant site check (0 encroachment).
+  3. Scenario C (`site_multi_constraint.geojson`): Shuangliu (`510116`) dual-constraint check
+     (expressway 30m setback + ecological protection redline HARD_VETO) & batch layer rendering.
 """
 
 from __future__ import annotations
@@ -302,6 +304,22 @@ async def run_scenario(
             "tool_name": ev.payload.get("tool_name"),
             "status": ev.payload.get("status"),
             "result_summary": ev.payload.get("result_summary"),
+            "error_code": (
+                (ev.payload.get("result_summary") or {}).get("error_code")
+                if isinstance(ev.payload.get("result_summary"), dict)
+                else None
+            )
+            or (
+                ((ev.payload.get("result_summary") or {}).get("error") or {}).get("code")
+                if isinstance(ev.payload.get("result_summary"), dict)
+                and isinstance((ev.payload.get("result_summary") or {}).get("error"), dict)
+                else None
+            )
+            or (
+                (ev.payload.get("error") or {}).get("code")
+                if isinstance(ev.payload.get("error"), dict)
+                else None
+            ),
         }
         for ev in events
         if ev.event_type in {"tool_started", "tool_completed", "browser_tool_requested", "browser_tool_completed"}
@@ -371,8 +389,22 @@ async def main() -> None:
             ),
         )
 
+        scenario_3 = await run_scenario(
+            app_svc=app_svc,
+            scenario_id="scenario_multi_constraint_veto",
+            fixture_name="site_multi_constraint.geojson",
+            file_ref="file-site-multi-constraint-01",
+            query=(
+                "请按四川省成都市双流区现行规范与全国生态保护红线管理规定，综合核查我已上传的拟建地块 "
+                "site_multi_constraint.geojson 是否同时侵入周边高速公路 30米 建筑控制区与双流区生态保护红线 "
+                "DEMO-ECO-SL-01；说明高速退距压占与生态保护红线刚性禁建一票否决结论及规范依据（含《公路安全保护条例》"
+                "与自然资发〔2022〕142号），请批量在地图上渲染高速管控带、生态红线压占区、高速压占冲突区与扣减后的合规净用地，"
+                "并给出精确面积与占比核算。"
+            ),
+        )
+
         combined = {
-            "scenarios": [scenario_1, scenario_2],
+            "scenarios": [scenario_1, scenario_2, scenario_3],
         }
         RESULT_PATH.parent.mkdir(parents=True, exist_ok=True)
         RESULT_PATH.write_text(json.dumps(combined, ensure_ascii=False, indent=2), encoding="utf-8")
